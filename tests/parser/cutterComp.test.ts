@@ -305,14 +305,15 @@ describe("2D Cutter Radius Compensation (G41/G42)", () => {
     expect(rollingArc!.durationSec).toBeGreaterThan(0);
   });
 
-  it("recomputes arcRadius/arcCenter/durationSec and emits OFFSET_COMP_INNER_ARC_GOUGE when inside arc R < tool radius", () => {
-    // Valid inside arc: R=12 with 10mm endmill (R_tool=5) => R_new = 7
+  it("recomputes arcRadius/arcCenter/durationSec and emits OFFSET_COMP_INNER_ARC_GOUGE without self-intersecting loops", () => {
+    // Valid inside arc: approach from off-contour (-10, -10) so G1 X12 Y0 is a compensated contour move
+    // R=12 with 10mm endmill (R_tool=5) => R_new = 7
     const validArcSrc = [
       "G90 G21 G17 G54",
       "T1 M6",
       "G43 H1",
       "S3000 M3",
-      "G0 X0 Y0 Z5",
+      "G0 X-10 Y-10 Z5",
       "G1 Z-2 F300",
       "G41 D1 G1 X0 Y0 F600",
       "G1 X12 Y0",
@@ -328,15 +329,20 @@ describe("2D Cutter Radius Compensation (G41/G42)", () => {
     expect(validArc).toBeDefined();
     expect(validArc!.arcCenter).toEqual({ x: 12, y: 12, z: -2 });
     expect(validArc!.arcRadius).toBeCloseTo(7, 4);
+    expect(validArc!.start.x).toBeCloseTo(12, 4);
+    expect(validArc!.start.y).toBeCloseTo(5, 4);
+    expect(validArc!.end.x).toBeCloseTo(19, 4);
+    expect(validArc!.end.y).toBeCloseTo(12, 4);
     expect(validArc!.durationSec).toBeCloseTo((((Math.PI / 2) * 7) / 600) * 60, 3);
 
-    // Gouging inside arc: R=3 mm with 10mm endmill (tool radius = 5 mm)
+    // Gouging inside arc flanked by two lines: R=3 mm with 10mm endmill (tool radius = 5 mm)
+    // Flanking offset lines y=5 and x=8 intersect cleanly at (8, 5); arc is collapsed so no self-intersecting loop occurs
     const gougeArcSrc = [
       "G90 G21 G17 G54",
       "T1 M6",
       "G43 H1",
       "S3000 M3",
-      "G0 X0 Y0 Z5",
+      "G0 X-10 Y-10 Z5",
       "G1 Z-2 F300",
       "G41 D1 G1 X0 Y0 F400",
       "G1 X10 Y0",
@@ -355,12 +361,51 @@ describe("2D Cutter Radius Compensation (G41/G42)", () => {
     expect(gougeDiag!.category).toBe("offset");
     expect(gougeDiag!.lineNumber).toBe(9);
 
-    // Clamped arc radius must not be negative or NaN
-    const clampedArc = gougeRes.segments.find((s) => s.type === "ccw_arc");
+    const gougeComp = gougeRes.segments.filter((s) => s.cutterComp === "left");
+    // No inverted or bridged gouge loop
+    expect(gougeComp.some((s) => s.type === "ccw_arc")).toBe(false);
+    // Lead-in: (-10,-10) -> (0,5)
+    expect(gougeComp[0].end.x).toBeCloseTo(0, 4);
+    expect(gougeComp[0].end.y).toBeCloseTo(5, 4);
+    // First contour line trimmed cleanly at corner intersection (8, 5) — zero X overshoot past 8
+    expect(gougeComp[1].start.x).toBeCloseTo(0, 4);
+    expect(gougeComp[1].start.y).toBeCloseTo(5, 4);
+    expect(gougeComp[1].end.x).toBeCloseTo(8, 4);
+    expect(gougeComp[1].end.y).toBeCloseTo(5, 4);
+    // Second contour line starts cleanly at (8, 5) — zero Y overshoot below 5
+    expect(gougeComp[2].start.x).toBeCloseTo(8, 4);
+    expect(gougeComp[2].start.y).toBeCloseTo(5, 4);
+    expect(gougeComp[2].end.x).toBeCloseTo(8, 4);
+    expect(gougeComp[2].end.y).toBeCloseTo(20, 4);
+    // Full path continuity check across all segments
+    for (let k = 1; k < gougeRes.segments.length; k++) {
+      expect(gougeRes.segments[k].start.x).toBeCloseTo(gougeRes.segments[k - 1].end.x, 4);
+      expect(gougeRes.segments[k].start.y).toBeCloseTo(gougeRes.segments[k - 1].end.y, 4);
+    }
+    expect(Number.isNaN(gougeRes.totalDurationSec)).toBe(false);
+
+    // Standalone full-circle gouge (no valid neighbor trim): clamps radius > 0 safely
+    const fullCircleGouge = [
+      "G90 G21 G17 G54",
+      "T1 M6",
+      "G43 H1",
+      "S3000 M3",
+      "G0 X0 Y0 Z5",
+      "G1 Z-2 F300",
+      "G41 D1 G1 X3 Y0 F400",
+      "G3 X3 Y0 I-3 J0",
+      "G40 G1 X0 Y0",
+      "M30",
+    ].join("\n");
+    const circleRes = parseProgram(fullCircleGouge, makeOpts({ cutterCompMode: "control" }));
+    expect(
+      circleRes.diagnostics.some((d) => d.code === "OFFSET_COMP_INNER_ARC_GOUGE")
+    ).toBe(true);
+    const clampedArc = circleRes.segments.find((s) => s.type === "ccw_arc");
     expect(clampedArc).toBeDefined();
     expect(clampedArc!.arcRadius!).toBeGreaterThan(0);
     expect(Number.isFinite(clampedArc!.durationSec)).toBe(true);
-    expect(Number.isNaN(gougeRes.totalDurationSec)).toBe(false);
+    expect(Number.isNaN(circleRes.totalDurationSec)).toBe(false);
   });
 
   it("emits OFFSET_COMP_UNCANCELLED on G0 rapid positioning, toolchange, or program end", () => {
@@ -615,5 +660,80 @@ describe("2D Cutter Radius Compensation (G41/G42)", () => {
     expect(latheComp[1].start.x).toBeCloseTo(21.0, 4);
     expect(latheComp[1].end.x).toBeCloseTo(21.0, 4);
     expect(latheComp[1].end.z).toBeCloseTo(-19.0, 4);
+  });
+
+  it("keeps front-turret lathe ISO quadrant +X radially outward on G41 OD facing + turning, and maintains rapid lead-in continuity", () => {
+    // Front turret OD facing outward (X0 -> X40 at Z0) then turning OD (Z0 -> Z-20) uses G41
+    // Tool T0301 uses tool 3 geometry (cornerRadius = 0.8, isoQuadrant = 3) despite offset register 01
+    const frontOdG41 = [
+      "G21 G18 G98",
+      "T0301",
+      "G97 S1200 M3",
+      "G0 X10 Z5",
+      "G41 G1 X0 Z0 F200",
+      "G1 X40 Z0",
+      "G1 Z-20",
+      "G40 G0 X60 Z5",
+      "M30",
+    ].join("\n");
+
+    const frontOdRes = parseProgram(
+      frontOdG41,
+      makeOpts({
+        machine: "lathe",
+        dialect: "fanuc",
+        latheTurret: "front",
+        cutterCompMode: "control",
+      })
+    );
+    expect(frontOdRes.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+    const frontOdComp = frontOdRes.segments.filter((s) => s.cutterComp === "left");
+    // Facing start at X0 with ISO quadrant 3 must shift radially outward to +0.8 (never -0.8 across centerline)
+    expect(frontOdComp[1].start.x).toBeCloseTo(0.8, 4);
+    expect(frontOdComp[1].start.z).toBeCloseTo(0.8, 4);
+    // Corner between face (Z=+0.8) and OD (X=20.8) meets at (20.8, 0.8)
+    expect(frontOdComp[1].end.x).toBeCloseTo(20.8, 4);
+    expect(frontOdComp[1].end.z).toBeCloseTo(0.8, 4);
+    // OD turn runs at X=20.8 and stops axially at Z=-19.2
+    expect(frontOdComp[2].start.x).toBeCloseTo(20.8, 4);
+    expect(frontOdComp[2].end.x).toBeCloseTo(20.8, 4);
+    expect(frontOdComp[2].end.z).toBeCloseTo(-19.2, 4);
+
+    // Rapid lead-in (G41 D1 G0 X0 Y0) connects continuously to first compensated cutting segment
+    const rapidLeadInSrc = [
+      "G90 G21 G17 G54",
+      "T1 M6",
+      "G43 H1",
+      "S3000 M3",
+      "G0 X-15 Y-15 Z5",
+      "G1 Z-2 F300",
+      "G41 D1 G0 X0 Y0",
+      "G1 X0 Y40 F400",
+      "G1 X40 Y40",
+      "G40 G1 X50 Y50",
+      "M30",
+    ].join("\n");
+    const rapidLeadRes = parseProgram(
+      rapidLeadInSrc,
+      makeOpts({ cutterCompMode: "control" })
+    );
+    expect(rapidLeadRes.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+    for (let k = 1; k < rapidLeadRes.segments.length; k++) {
+      expect(rapidLeadRes.segments[k].start.x).toBeCloseTo(
+        rapidLeadRes.segments[k - 1].end.x,
+        4
+      );
+      expect(rapidLeadRes.segments[k].start.y).toBeCloseTo(
+        rapidLeadRes.segments[k - 1].end.y,
+        4
+      );
+    }
+    const rapidCompCuts = rapidLeadRes.segments.filter(
+      (s) => s.cutterComp === "left" && s.type === "linear"
+    );
+    expect(rapidCompCuts[0].start.x).toBeCloseTo(-5, 4);
+    expect(rapidCompCuts[0].start.y).toBeCloseTo(0, 4);
+    expect(rapidCompCuts[0].end.x).toBeCloseTo(-5, 4);
+    expect(rapidCompCuts[0].end.y).toBeCloseTo(45, 4);
   });
 });

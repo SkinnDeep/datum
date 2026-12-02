@@ -49,6 +49,7 @@ interface OffsetPrimitive {
   effectiveCCW?: boolean;
   isFullCircle?: boolean;
   gouged?: boolean;
+  collapsed?: boolean;
   gougeDiag?: Diagnostic;
 }
 
@@ -169,6 +170,12 @@ function computeArcDuration(
 }
 
 function resolveTool(seg: MotionSegment, opts: CompOptions): ToolDef | undefined {
+  if (opts.machine === "lathe") {
+    return (
+      opts.tools[seg.toolNumber] ??
+      (seg.dOffset > 0 ? opts.tools[seg.dOffset] : undefined)
+    );
+  }
   if (seg.dOffset > 0 && opts.tools[seg.dOffset]) {
     return opts.tools[seg.dOffset];
   }
@@ -226,8 +233,9 @@ function getLatheQuadrantShiftUV(
   };
   const base = map[q];
   if (!base) return null;
-  const qxEff = opts.latheTurret === "front" ? -base.qx : base.qx;
-  return { qu: base.qz, qv: qxEff };
+  // +X is always radially outward from spindle centerline on both rear and front turrets;
+  // front turret flips viewing handedness (G2/G3, G41/G42), not the radial +X axis sign.
+  return { qu: base.qz, qv: base.qx };
 }
 
 function applyLatheBoundaryQuadrant(
@@ -443,6 +451,54 @@ function resolveJunction(
   return { kind: "bridge", aEnd: { ...a.offEnd }, bStart: { ...b.offStart } };
 }
 
+function canCollapseGougedArc(
+  a: OffsetPrimitive,
+  b: OffsetPrimitive,
+  c: OffsetPrimitive,
+  offsetRadius: number,
+  effectiveSide: 1 | -1,
+  flipHandedness: boolean
+): boolean {
+  if (a.gouged || c.gouged || b.isFullCircle) return false;
+  const absR = Math.abs(offsetRadius);
+  const vertex = b.center ?? a.pEnd;
+  const junc = resolveJunction(
+    a,
+    c,
+    vertex,
+    offsetRadius,
+    effectiveSide,
+    flipHandedness
+  );
+  if (junc.kind !== "point") return false;
+  const p = junc.point;
+  const origR = b.origRadius ?? 0;
+  const margin = absR * 2 + origR * 2;
+
+  if (a.kind === "linear") {
+    const lenA = dist2D(a.pStart, a.pEnd);
+    const tA = dot2D(
+      { u: p.u - a.offStart.u, v: p.v - a.offStart.v },
+      a.endTangent
+    );
+    if (tA < -1e-4 || tA > lenA + margin) return false;
+  }
+
+  if (c.kind === "linear") {
+    const lenC = dist2D(c.pStart, c.pEnd);
+    const tC = dot2D(
+      { u: p.u - c.offStart.u, v: p.v - c.offStart.v },
+      c.startTangent
+    );
+    if (tC < -margin || tC > lenC + 1e-4) return false;
+  }
+
+  const maxDist = absR * 4 + origR * 4 + dist2D(a.pEnd, c.pStart) * 2;
+  if (dist2D(p, vertex) > maxDist) return false;
+
+  return true;
+}
+
 function isPlanarMove(seg: MotionSegment, axes: PlaneAxes): boolean {
   if (seg.type === "cw_arc" || seg.type === "ccw_arc") {
     return (seg.arcRadius ?? 0) > 1e-6 && seg.arcCenter !== undefined;
@@ -506,6 +562,7 @@ export function applyCutterCompensation(
   let prevEndedOffset: Vec3 | null = null;
   let prevCompState: "off" | "left" | "right" = "off";
   let prevToolNumber: number | null = null;
+  let lastRapidLeadInIdx: number | null = null;
 
   let i = 0;
   while (i < segments.length) {
@@ -549,6 +606,7 @@ export function applyCutterCompensation(
       out.push(cloned);
       prevCompState = "off";
       prevToolNumber = seg.toolNumber;
+      lastRapidLeadInIdx = null;
       i += 1;
       continue;
     }
@@ -589,6 +647,7 @@ export function applyCutterCompensation(
         prevEndedOffset = null;
       }
       out.push(cloned);
+      lastRapidLeadInIdx = !clearlyRapidPositioning ? out.length - 1 : null;
       prevCompState = seg.cutterComp;
       prevToolNumber = seg.toolNumber;
       i += 1;
@@ -639,6 +698,7 @@ export function applyCutterCompensation(
       }
       prevCompState = runComp;
       prevToolNumber = runTool;
+      lastRapidLeadInIdx = null;
       continue;
     }
 
@@ -815,11 +875,39 @@ export function applyCutterCompensation(
       }
     }
 
+    // Collapse gouged inner arcs flanked by valid intersecting neighbors so we trim the corner cleanly
+    // instead of creating a self-intersecting loop through the original arc center.
+    for (let p = 1; p < primitives.length - 1; p++) {
+      const prim = primitives[p];
+      if (!prim.gouged || prim.kind !== "arc" || prim.isFullCircle) continue;
+      let prevIdx = p - 1;
+      while (prevIdx >= 0 && primitives[prevIdx].collapsed) prevIdx -= 1;
+      let nextIdx = p + 1;
+      while (nextIdx < primitives.length && primitives[nextIdx].collapsed) {
+        nextIdx += 1;
+      }
+      if (prevIdx < 0 || nextIdx >= primitives.length) continue;
+      if (
+        canCollapseGougedArc(
+          primitives[prevIdx],
+          prim,
+          primitives[nextIdx],
+          offsetRadius,
+          effectiveSide,
+          flipHandedness
+        )
+      ) {
+        prim.collapsed = true;
+      }
+    }
+
+    const activePrimitives = primitives.filter((pr) => !pr.collapsed);
+
     // Apply lathe ISO quadrant boundary shift at start/end of open contour chains
     const latheShift = getLatheQuadrantShiftUV(tool, opts);
-    if (latheShift && primitives.length > 0) {
-      const firstPrim = primitives[0];
-      const lastPrim = primitives[primitives.length - 1];
+    if (latheShift && activePrimitives.length > 0) {
+      const firstPrim = activePrimitives[0];
+      const lastPrim = activePrimitives[activePrimitives.length - 1];
       if (firstPrim.kind === "linear") {
         firstPrim.curStart = applyLatheBoundaryQuadrant(
           firstPrim.curStart,
@@ -839,9 +927,9 @@ export function applyCutterCompensation(
     }
 
     // Resolve closed concave interior contours (e.g. pockets) so lead-in/lead-out do not gouge the closing wall
-    if (primitives.length >= 2) {
-      const firstPrim = primitives[0];
-      const lastPrim = primitives[primitives.length - 1];
+    if (activePrimitives.length >= 2) {
+      const firstPrim = activePrimitives[0];
+      const lastPrim = activePrimitives[activePrimitives.length - 1];
       if (
         !firstPrim.gouged &&
         !lastPrim.gouged &&
@@ -868,23 +956,28 @@ export function applyCutterCompensation(
       }
     }
 
-    // Resolve all internal consecutive contour junctions
-    const junctionsAfter: Array<JunctionResult | null> = new Array(
-      primitives.length
-    ).fill(null);
+    // Resolve all internal consecutive active contour junctions
+    const junctionsAfterPrim = new Map<OffsetPrimitive, JunctionResult>();
 
-    for (let p = 0; p < primitives.length - 1; p++) {
-      const a = primitives[p];
-      const b = primitives[p + 1];
+    for (let p = 0; p < activePrimitives.length - 1; p++) {
+      const a = activePrimitives[p];
+      const b = activePrimitives[p + 1];
+      const vertex =
+        dist2D(a.pEnd, b.pStart) < 1e-4
+          ? a.pEnd
+          : {
+              u: (a.pEnd.u + b.pStart.u) / 2,
+              v: (a.pEnd.v + b.pStart.v) / 2,
+            };
       const junc = resolveJunction(
         a,
         b,
-        a.pEnd,
+        vertex,
         offsetRadius,
         effectiveSide,
         flipHandedness
       );
-      junctionsAfter[p] = junc;
+      junctionsAfterPrim.set(a, junc);
       if (junc.kind === "point") {
         a.curEnd = { ...junc.point };
         b.curStart = { ...junc.point };
@@ -897,10 +990,37 @@ export function applyCutterCompensation(
       }
     }
 
-    // Map contour run indices to primitive indices for ordered emission
-    const runIdxToPrimIdx = new Map<number, number>();
-    for (let p = 0; p < primitives.length; p++) {
-      runIdxToPrimIdx.set(primitives[p].segIndexInRun, p);
+    // If the immediately preceding segment was a rapid lead-in (G41/G42 G0),
+    // smoothly connect its end to the first active compensated start point.
+    if (
+      lastRapidLeadInIdx !== null &&
+      lastRapidLeadInIdx === out.length - 1 &&
+      activePrimitives.length > 0 &&
+      !hasLeadInMove
+    ) {
+      const rapidSeg = out[lastRapidLeadInIdx];
+      const firstPrim = activePrimitives[0];
+      const newRapidEnd = from2D(firstPrim.curStart, rapidSeg.end[axes.w], axes);
+      rapidSeg.end = newRapidEnd;
+      rapidSeg.durationSec = computeLinearDuration(
+        "rapid",
+        rapidSeg.start,
+        rapidSeg.end,
+        rapidSeg.feedMmPerMin
+      );
+      prevEndedOffset = { ...newRapidEnd };
+    }
+    const resumedUncompensatedAfterRapid =
+      !isLeadInRun &&
+      prevEndedOffset === null &&
+      !hasLeadInMove &&
+      activePrimitives.length > 0;
+    lastRapidLeadInIdx = null;
+
+    // Map contour run indices to primitives for ordered emission
+    const runIdxToPrim = new Map<number, OffsetPrimitive>();
+    for (const prim of primitives) {
+      runIdxToPrim.set(prim.segIndexInRun, prim);
     }
 
     // Emit all segments of the run in original order, inserting rolling arcs / bridges at junctions
@@ -913,7 +1033,7 @@ export function applyCutterCompensation(
 
       // Explicit lead-in linear move (off -> left/right)
       if (r === leadInRunIdx) {
-        const firstPrim = primitives[0];
+        const firstPrim = activePrimitives[0] ?? primitives[0];
         const leadStart = currentCursor ? { ...currentCursor } : { ...s.start };
         const leadEnd = from2D(firstPrim.curStart, s.end[axes.w], axes);
         out.push({
@@ -931,20 +1051,50 @@ export function applyCutterCompensation(
         continue;
       }
 
-      const primIdx = runIdxToPrimIdx.get(r);
-      if (primIdx !== undefined) {
-        const prim = primitives[primIdx];
-        // Single-segment run starting from comp off: keep start uncompensated (lead-in on single move)
-        const isSingleSegmentLeadIn =
-          isLeadInRun &&
-          !hasLeadInMove &&
-          primIdx === 0 &&
-          prim.kind === "linear";
-        const segStart = isSingleSegmentLeadIn
-          ? currentCursor
-            ? { ...currentCursor }
-            : { ...s.start }
-          : from2D(prim.curStart, s.start[axes.w], axes);
+      const prim = runIdxToPrim.get(r);
+      if (prim !== undefined) {
+        // Collapsed gouged inner arc: omit segment (flanking neighbors already meet at trimmed corner)
+        if (prim.collapsed) {
+          if (prim.gougeDiag) {
+            prim.gougeDiag.segmentIndex = Math.max(0, out.length - 1);
+          }
+          continue;
+        }
+
+        const isFirstActivePrim = activePrimitives[0] === prim;
+        // Single-segment lead-in or post-rapid resumption starting from uncompensated position
+        const rampFromUncompensated =
+          isFirstActivePrim &&
+          ((isLeadInRun && !hasLeadInMove) || resumedUncompensatedAfterRapid);
+
+        if (rampFromUncompensated && prim.kind === "arc") {
+          const rampStart = currentCursor ? { ...currentCursor } : { ...s.start };
+          const rampEnd = from2D(prim.curStart, s.start[axes.w], axes);
+          if (dist2D(to2D(rampStart, axes), prim.curStart) > 1e-5) {
+            out.push({
+              ...s,
+              type: "linear",
+              start: rampStart,
+              end: rampEnd,
+              arcCenter: undefined,
+              arcRadius: undefined,
+              durationSec: computeLinearDuration(
+                "linear",
+                rampStart,
+                rampEnd,
+                s.feedMmPerMin
+              ),
+            });
+            currentCursor = { ...rampEnd };
+          }
+        }
+
+        const segStart =
+          rampFromUncompensated && prim.kind === "linear"
+            ? currentCursor
+              ? { ...currentCursor }
+              : { ...s.start }
+            : from2D(prim.curStart, s.start[axes.w], axes);
         const segEnd = from2D(prim.curEnd, s.end[axes.w], axes);
 
         if (prim.kind === "linear") {
@@ -989,7 +1139,7 @@ export function applyCutterCompensation(
         currentCursor = { ...segEnd };
 
         // Emit rolling fillet arc or bridge connector if resolved for this junction
-        const junc = junctionsAfter[primIdx];
+        const junc = junctionsAfterPrim.get(prim);
         if (junc && junc.kind === "roll") {
           const wVal = s.end[axes.w];
           const rollStart = from2D(junc.arcStart, wVal, axes);
