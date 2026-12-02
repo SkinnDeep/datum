@@ -447,6 +447,36 @@ function applyModalSetupCodes(
   }
 }
 
+function maybeReportHMismatch(
+  rt: InterpreterRuntime,
+  lineNumber: number,
+  extra?: { segmentIndex?: number; position?: Vec3 }
+): void {
+  const { modal, opts, dialect } = rt;
+  if (
+    opts.machine !== "mill" ||
+    !dialect.requireG43OnMill ||
+    modal.toolLengthComp !== "pos" ||
+    (dialect.usesSiemensDLengthOffset && modal.dOffset > 0) ||
+    modal.hOffset === modal.toolNumber
+  ) {
+    return;
+  }
+  const mismatchKey = `${modal.toolNumber}:${modal.hOffset}`;
+  if (rt.reportedHMismatchKey !== mismatchKey) {
+    rt.reportedHMismatchKey = mismatchKey;
+    pushDiag(
+      rt,
+      dialect.hMismatchSeverity,
+      "offset",
+      "OFFSET_H_MISMATCH",
+      lineNumber,
+      `Tool length offset H${modal.hOffset} does not match active tool T${modal.toolNumber}.`,
+      extra
+    );
+  }
+}
+
 function applyToolAndOffsetCodes(
   rt: InterpreterRuntime,
   block: TokenizedBlock,
@@ -541,8 +571,8 @@ function applyToolAndOffsetCodes(
 
   for (const g of gCodes) {
     if (g === 40) modal.cutterComp = "off";
-    else if (g === 41) modal.cutterComp = "left";
-    else if (g === 42) modal.cutterComp = "right";
+    else if (g === 41 && dialect.supportsCutterComp) modal.cutterComp = "left";
+    else if (g === 42 && dialect.supportsCutterComp) modal.cutterComp = "right";
   }
 
   const dWord = getWord(block, "D");
@@ -588,25 +618,8 @@ function applyToolAndOffsetCodes(
     }
   }
 
-  if (
-    opts.machine === "mill" &&
-    dialect.requireG43OnMill &&
-    modal.toolLengthComp === "pos" &&
-    !(dialect.usesSiemensDLengthOffset && modal.dOffset > 0) &&
-    modal.hOffset !== modal.toolNumber
-  ) {
-    const mismatchKey = `${modal.toolNumber}:${modal.hOffset}`;
-    if (rt.reportedHMismatchKey !== mismatchKey) {
-      rt.reportedHMismatchKey = mismatchKey;
-      pushDiag(
-        rt,
-        dialect.hMismatchSeverity,
-        "offset",
-        "OFFSET_H_MISMATCH",
-        block.lineNumber,
-        `Tool length offset H${modal.hOffset} does not match active tool T${modal.toolNumber}.`
-      );
-    }
+  if (gCodes.includes(43) || hWord !== undefined) {
+    maybeReportHMismatch(rt, block.lineNumber);
   }
 }
 
@@ -881,11 +894,16 @@ function executeStandardMotion(
     nextPos.z =
       nextPos.z + wWord * unitScale + (desiredZDelta - rt.appliedZToolDelta);
     rt.appliedZToolDelta = desiredZDelta;
-  } else if (isCut && opts.machine === "lathe" && modal.hOffset === 0) {
-    if (desiredZDelta !== rt.appliedZToolDelta) {
-      nextPos.z += desiredZDelta - rt.appliedZToolDelta;
-      rt.appliedZToolDelta = desiredZDelta;
-    }
+  } else if (isCut && desiredZDelta !== rt.appliedZToolDelta) {
+    nextPos.z += desiredZDelta - rt.appliedZToolDelta;
+    rt.appliedZToolDelta = desiredZDelta;
+  }
+
+  if (isCut || zWord !== undefined) {
+    maybeReportHMismatch(rt, block.lineNumber, {
+      segmentIndex: rt.segments.length,
+      position: { ...nextPos },
+    });
   }
 
   if (
@@ -1232,6 +1250,10 @@ export function parseProgram(
         i = nextIdx;
         continue;
       }
+    }
+
+    if (gCodes.includes(4)) {
+      continue;
     }
 
     for (const g of gCodes) {

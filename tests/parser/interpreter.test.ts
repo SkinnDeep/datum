@@ -298,6 +298,105 @@ describe("parseProgram — unit scaling and offsets", () => {
       )
     ).toBe(true);
     expect(noG43Res.segments[1].end.z).toBeCloseTo(-2 - 60, 4);
+
+    // G49 followed by XY-only G1 without Z/W must still apply -stickout shift and OFFSET_MISSING_G43
+    const g49XyOnlySrc = [
+      "G90 G21 G17 G54",
+      "T1 M6",
+      "G43 H1",
+      "S3000 M3",
+      "G0 X0 Y0 Z5",
+      "G1 Z-2 F300",
+      "G49",
+      "G1 X25 F300",
+      "M30",
+    ].join("\n");
+    const g49XyRes = parseProgram(g49XyOnlySrc, makeOpts({ dialect: "fanuc" }));
+    expect(
+      g49XyRes.diagnostics.some(
+        (d) => d.code === "OFFSET_MISSING_G43" && d.severity === "error"
+      )
+    ).toBe(true);
+    expect(g49XyRes.segments[2].end.x).toBeCloseTo(25, 4);
+    expect(g49XyRes.segments[2].end.z).toBeCloseTo(-2 - 60, 4);
+  });
+
+  it("allows multi-tool mill toolchanges (T1 M6 / G43 H1 ... T2 M6 / G43 H2) without false H mismatch and catches missing G43 H2", () => {
+    const cleanMultiTool = [
+      "G90 G21 G17 G54",
+      "T1 M6",
+      "G43 H1 Z25",
+      "S3000 M3 M8",
+      "G0 X0 Y0",
+      "G1 Z-2 F300",
+      "G0 Z25",
+      "G28 G91 Z0",
+      "M9",
+      "T2 M6",
+      "G90 G0 X20 Y20",
+      "G43 H2 Z25",
+      "S4000 M3 M8",
+      "G1 Z-4 F250",
+      "M9",
+      "M30",
+    ].join("\n");
+
+    const cleanHaas = parseProgram(
+      cleanMultiTool,
+      makeOpts({ dialect: "haas", machine: "mill" })
+    );
+    expect(cleanHaas.diagnostics).toEqual([]);
+    expect(cleanHaas.segments.at(-1)?.toolNumber).toBe(2);
+    expect(cleanHaas.segments.at(-1)?.end.z).toBeCloseTo(-4, 4);
+
+    // T2 M6 without updating G43 H2 (H1 stickout=60 vs T2 stickout=40 => +20mm shift)
+    const missingH2 = [
+      "G90 G21 G17 G54",
+      "T1 M6",
+      "G43 H1 Z25",
+      "S3000 M3 M8",
+      "G1 Z-2 F300",
+      "G0 Z25",
+      "M9",
+      "T2 M6",
+      "S4000 M3 M8",
+      "G0 X20 Y20 Z10",
+      "G1 Z-4 F250",
+      "M9",
+      "M30",
+    ].join("\n");
+
+    const haasMissingH2 = parseProgram(
+      missingH2,
+      makeOpts({ dialect: "haas", machine: "mill" })
+    );
+    const mismatch = haasMissingH2.diagnostics.find(
+      (d) => d.code === "OFFSET_H_MISMATCH"
+    );
+    expect(mismatch).toBeDefined();
+    expect(mismatch?.severity).toBe("error");
+    expect(mismatch?.lineNumber).toBe(10);
+    expect(haasMissingH2.segments.at(-1)?.end.z).toBeCloseTo(-4 + 20, 4);
+  });
+
+  it("ignores G04 dwell X-word as motion and keeps GRBL cutterComp off on G41/G42", () => {
+    const src = [
+      "G90 G21 G17",
+      "S3000 M3",
+      "G0 X10 Y10 Z5",
+      "G04 X1.5",
+      "G41 D1",
+      "G1 X30 F300",
+      "M30",
+    ].join("\n");
+
+    const res = parseProgram(src, makeOpts({ dialect: "grbl", machine: "mill" }));
+    // Only two physical moves: G0 X10 Y10 Z5 and G1 X30 (G04 X1.5 must NOT emit a move to X1.5)
+    expect(res.segments).toHaveLength(2);
+    expect(res.segments[0].end).toEqual({ x: 10, y: 10, z: 5 });
+    expect(res.segments[1].start).toEqual({ x: 10, y: 10, z: 5 });
+    expect(res.segments[1].end).toEqual({ x: 30, y: 10, z: 5 });
+    expect(res.segments[1].cutterComp).toBe("off");
   });
 
   it("resolves Siemens T=\"name\" D1 without false H mismatch", () => {
