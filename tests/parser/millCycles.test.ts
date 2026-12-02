@@ -567,8 +567,9 @@ describe("millCycles — Siemens CYCLE81 and CYCLE83", () => {
       "MCALL CYCLE81(22, 0, 2, -10)",
       "X10 Y10",
       "X30 Y10",
-      "MCALL",
+      "MCALL ; cancel modal drill cycle",
       "G0 X50 Y50 Z30",
+      "X60 Y50",
       "CYCLE83(22, 0, 2, -18, , -5, , , , , , 0)",
       "M30",
     ].join("\n");
@@ -953,5 +954,201 @@ describe("millCycles — Haas G150 General Purpose Pocket Milling (Review Focus 
         (d) => d.code === "SYNTAX_INVALID_POCKET" && d.severity === "error"
       )
     ).toBe(true);
+  });
+
+  it("keeps L-shaped G150 strictly inside boundary with interior roughing in wear mode (K=0 and K=0.05)", () => {
+    const lPoly: Pt2[] = [
+      { x: 0, y: 0 },
+      { x: 60, y: 0 },
+      { x: 60, y: 25 },
+      { x: 25, y: 25 },
+      { x: 25, y: 60 },
+      { x: 0, y: 60 },
+    ];
+
+    for (const kWord of ["", "K0.05"]) {
+      const src = [
+        "G90 G21 G17 G54",
+        "T1 M6 G43 H1",
+        "S4000 M3 M8",
+        "G0 X15 Y15 Z10",
+        `G150 P200 X15 Y15 Z-6 Q6 R2 I5 ${kWord} D1 F400`,
+        "M9",
+        "M30",
+        "N200 G01 X0 Y0",
+        "X60",
+        "Y25",
+        "X25",
+        "Y60",
+        "X0",
+        "Y0",
+        "M99",
+      ].join("\n");
+
+      const res = parseProgram(
+        src,
+        makeOpts({ dialect: "haas", cutterCompMode: "wear" })
+      );
+      expect(res.diagnostics.filter((d) => d.severity === "error")).toHaveLength(
+        0
+      );
+
+      const cutSegs = res.segments.filter(
+        (s) => s.cycleTag === "G150" && s.type !== "rapid"
+      );
+      // Must include interior scanline roughing + perimeter passes (well above just the 6-edge boundary)
+      expect(cutSegs.length).toBeGreaterThan(15);
+
+      let reachedBottomLeg = false;
+      let reachedTopLeg = false;
+      for (const seg of cutSegs) {
+        for (const pt of sampleSegmentXY(seg, 24)) {
+          expect(
+            isPointInPolygon(pt, lPoly),
+            `Wear mode (${kWord || "K0"}) cutting point (${pt.x.toFixed(4)}, ${pt.y.toFixed(4)}) escaped L-shape`
+          ).toBe(true);
+          expect(distPointToPolygonBoundary(pt, lPoly)).toBeGreaterThan(1e-4);
+          if (pt.x > 45 && pt.y < 20) reachedBottomLeg = true;
+          if (pt.x < 20 && pt.y > 45) reachedTopLeg = true;
+        }
+      }
+      expect(reachedBottomLeg).toBe(true);
+      expect(reachedTopLeg).toBe(true);
+    }
+  });
+
+  it("handles concave G150 pockets with short shelf/step edges (< toolRadius) adjacent to reflex corners without gap errors", () => {
+    // 1. Short 3mm stepped shelf at the re-entrant corner with Ø10 endmill (r=5 > 3)
+    const steppedPoly: Pt2[] = [
+      { x: 0, y: 0 },
+      { x: 60, y: 0 },
+      { x: 60, y: 25 },
+      { x: 28, y: 25 },
+      { x: 28, y: 28 },
+      { x: 25, y: 28 },
+      { x: 25, y: 60 },
+      { x: 0, y: 60 },
+    ];
+    const steppedSrc = [
+      "G90 G21 G17 G54",
+      "T1 M6 G43 H1",
+      "S4000 M3",
+      "G0 X15 Y15 Z10",
+      "G150 P230 X15 Y15 Z-6 Q6 R2 I4 K0.5 D1 F400",
+      "M30",
+      "N230 G01 X0 Y0",
+      "X60 Y0",
+      "X60 Y25",
+      "X28 Y25",
+      "X28 Y28",
+      "X25 Y28",
+      "X25 Y60",
+      "X0 Y60",
+      "X0 Y0",
+      "M99",
+    ].join("\n");
+
+    const steppedRes = parseProgram(steppedSrc, makeOpts({ dialect: "haas" }));
+    expect(
+      steppedRes.diagnostics.filter((d) => d.severity === "error")
+    ).toHaveLength(0);
+    const steppedCuts = steppedRes.segments.filter(
+      (s) => s.cycleTag === "G150" && s.type !== "rapid"
+    );
+    expect(steppedCuts.length).toBeGreaterThan(10);
+    for (const seg of steppedCuts) {
+      for (const pt of sampleSegmentXY(seg, 20)) {
+        expect(isPointInPolygon(pt, steppedPoly)).toBe(true);
+        expect(
+          distPointToPolygonBoundary(pt, steppedPoly)
+        ).toBeGreaterThanOrEqual(5 - 0.15);
+      }
+    }
+
+    // 2. Short 3mm horizontal shelf adjacent to a reflex corner on the right leg
+    const shelfPoly: Pt2[] = [
+      { x: 0, y: 0 },
+      { x: 60, y: 0 },
+      { x: 60, y: 25 },
+      { x: 57, y: 25 },
+      { x: 57, y: 28 },
+      { x: 25, y: 28 },
+      { x: 25, y: 60 },
+      { x: 0, y: 60 },
+    ];
+    const shelfSrc = [
+      "G90 G21 G17 G54",
+      "T1 M6 G43 H1",
+      "S4000 M3",
+      "G0 X15 Y15 Z10",
+      "G150 P240 X15 Y15 Z-6 Q6 R2 I4 D1 F400",
+      "M30",
+      "N240 G01 X0 Y0",
+      "X60 Y0",
+      "X60 Y25",
+      "X57 Y25",
+      "X57 Y28",
+      "X25 Y28",
+      "X25 Y60",
+      "X0 Y60",
+      "X0 Y0",
+      "M99",
+    ].join("\n");
+
+    const shelfRes = parseProgram(shelfSrc, makeOpts({ dialect: "haas" }));
+    expect(
+      shelfRes.diagnostics.filter((d) => d.severity === "error")
+    ).toHaveLength(0);
+    const shelfCuts = shelfRes.segments.filter(
+      (s) => s.cycleTag === "G150" && s.type !== "rapid"
+    );
+    expect(shelfCuts.length).toBeGreaterThan(10);
+    for (const seg of shelfCuts) {
+      for (const pt of sampleSegmentXY(seg, 20)) {
+        expect(isPointInPolygon(pt, shelfPoly)).toBe(true);
+        expect(
+          distPointToPolygonBoundary(pt, shelfPoly)
+        ).toBeGreaterThanOrEqual(5 - 0.15);
+      }
+    }
+  });
+
+  it("does not double-offset or emit OFFSET_COMP_UNCANCELLED when G41 appears directly on a G150 block", () => {
+    const src = [
+      "G90 G21 G17 G54",
+      "T1 M6 G43 H1",
+      "S4000 M3 M8",
+      "G0 X20 Y15 Z10",
+      "G150 G41 P100 X20 Y15 Z-8 Q8 R2 I4 D1 F400",
+      "G0 Z50",
+      "M9",
+      "M30",
+      "N100 G01 X0 Y0",
+      "X40",
+      "Y30",
+      "X0",
+      "Y0",
+      "M99",
+    ].join("\n");
+
+    const res = parseProgram(src, makeOpts({ dialect: "haas" }));
+    expect(res.diagnostics.filter((d) => d.severity === "error")).toHaveLength(0);
+    expect(
+      res.diagnostics.some((d) => d.code === "OFFSET_COMP_UNCANCELLED")
+    ).toBe(false);
+
+    const cutSegs = res.segments.filter(
+      (s) => s.cycleTag === "G150" && s.type !== "rapid" && s.start.z === s.end.z
+    );
+    expect(cutSegs.length).toBeGreaterThan(4);
+    expect(cutSegs.every((s) => s.cutterComp === "off")).toBe(true);
+
+    // Single toolRadius=5 offset (X in [5, 35], Y in [5, 25]), NOT double-offset [10, 30] x [10, 20]
+    const xs = cutSegs.flatMap((s) => [s.start.x, s.end.x]);
+    const ys = cutSegs.flatMap((s) => [s.start.y, s.end.y]);
+    expect(Math.min(...xs)).toBeCloseTo(5, 1);
+    expect(Math.max(...xs)).toBeCloseTo(35, 1);
+    expect(Math.min(...ys)).toBeCloseTo(5, 1);
+    expect(Math.max(...ys)).toBeCloseTo(25, 1);
   });
 });

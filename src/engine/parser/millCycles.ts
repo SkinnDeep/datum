@@ -1055,6 +1055,11 @@ function distSegmentToPolygonBoundary(a: Pt2, b: Pt2, poly: Pt2[]): number {
   return minD;
 }
 
+function computeSafeClearance(clearance: number): number {
+  const tol = Math.min(0.12, clearance * 0.05);
+  return Math.max(1e-4, clearance - tol);
+}
+
 function isSegmentStrictlySafe(
   a: Pt2,
   b: Pt2,
@@ -1069,24 +1074,12 @@ function isSegmentStrictlySafe(
   ) {
     return false;
   }
-  return distSegmentToPolygonBoundary(a, b, poly) >= minClearance;
+  return (
+    distSegmentToPolygonBoundary(a, b, poly) >= Math.max(1e-5, minClearance)
+  );
 }
 
-function intersectInfiniteLines(
-  p1: Pt2,
-  d1: Pt2,
-  p2: Pt2,
-  d2: Pt2
-): Pt2 | null {
-  const denom = cross2(d1.x, d1.y, d2.x, d2.y);
-  if (Math.abs(denom) < 1e-9) return null;
-  const dx = p2.x - p1.x;
-  const dy = p2.y - p1.y;
-  const t = cross2(dx, dy, d2.x, d2.y) / denom;
-  return { x: p1.x + t * d1.x, y: p1.y + t * d1.y };
-}
-
-function intersectSegmentsStrict(
+function intersectSegmentsForSplit(
   a: Pt2,
   b: Pt2,
   c: Pt2,
@@ -1102,8 +1095,16 @@ function intersectSegmentsStrict(
   const qpy = c.y - a.y;
   const t = cross2(qpx, qpy, sX, sY) / denom;
   const u = cross2(qpx, qpy, rX, rY) / denom;
-  if (t > 1e-6 && t < 1 - 1e-6 && u > 1e-6 && u < 1 - 1e-6) {
-    return { t, u, pt: { x: a.x + t * rX, y: a.y + t * rY } };
+  if (t >= -1e-6 && t <= 1 + 1e-6 && u >= -1e-6 && u <= 1 + 1e-6) {
+    const tInterior = t > 1e-6 && t < 1 - 1e-6;
+    const uInterior = u > 1e-6 && u < 1 - 1e-6;
+    if (tInterior || uInterior) {
+      return {
+        t: Math.max(0, Math.min(1, t)),
+        u: Math.max(0, Math.min(1, u)),
+        pt: { x: a.x + t * rX, y: a.y + t * rY },
+      };
+    }
   }
   return null;
 }
@@ -1120,15 +1121,17 @@ interface ShiftedEdge {
  * Computes exact inward offset closed CCW loop(s) for any simple convex or concave
  * CCW polygon `poly` at distance `d`.
  *
- * Uses shifted edges + convex miters + reflex corner circular arcs + iterative
- * collapsed-edge pruning + self-intersection planar splitting & exact boundary-distance
- * filtering so self-intersections / pinched necks / re-entrant corners are handled safely.
+ * Uses the exact Minkowski inward-offset envelope: every shifted edge segment
+ * plus a CW circular arc of radius `d` at each reflex vertex, split at all
+ * pairwise intersections and filtered by strict interior & boundary-distance
+ * validity. Handles short shelves adjacent to reflex corners, pinched necks,
+ * and arbitrary concave geometries without discontinuity gaps.
  */
 function offsetPolygonInward(poly: Pt2[], d: number): Pt2[][] {
   if (poly.length < 3) return [];
   if (d <= 1e-6) return [poly.map((p) => ({ ...p }))];
 
-  let edges: ShiftedEdge[] = [];
+  const edges: ShiftedEdge[] = [];
   for (let i = 0; i < poly.length; i++) {
     const p0 = poly[i];
     const p1 = poly[(i + 1) % poly.length];
@@ -1151,75 +1154,17 @@ function offsetPolygonInward(poly: Pt2[], d: number): Pt2[][] {
 
   if (edges.length < 3) return [];
 
-  // Iteratively prune any shifted edge that collapses (reverses) between its two neighbors
-  for (let iter = 0; iter < edges.length; iter++) {
-    if (edges.length < 3) break;
-    const trimmedStarts: Pt2[] = new Array(edges.length);
-    const trimmedEnds: Pt2[] = new Array(edges.length);
-
-    for (let i = 0; i < edges.length; i++) {
-      const prev = edges[(i - 1 + edges.length) % edges.length];
-      const curr = edges[i];
-      const c = cross2(prev.dir.x, prev.dir.y, curr.dir.x, curr.dir.y);
-      if (c > 1e-6) {
-        const inter = intersectInfiniteLines(prev.a, prev.dir, curr.a, curr.dir);
-        if (inter && dist2(inter, curr.origStart) <= d * 5) {
-          trimmedEnds[(i - 1 + edges.length) % edges.length] = inter;
-          trimmedStarts[i] = inter;
-        } else {
-          trimmedEnds[(i - 1 + edges.length) % edges.length] = prev.b;
-          trimmedStarts[i] = curr.a;
-        }
-      } else {
-        trimmedEnds[(i - 1 + edges.length) % edges.length] = prev.b;
-        trimmedStarts[i] = curr.a;
-      }
-    }
-
-    let removedAny = false;
-    const surviving: ShiftedEdge[] = [];
-    for (let i = 0; i < edges.length; i++) {
-      const s = trimmedStarts[i];
-      const e = trimmedEnds[i];
-      const dot = (e.x - s.x) * edges[i].dir.x + (e.y - s.y) * edges[i].dir.y;
-      if (dot < -1e-5) {
-        removedAny = true;
-      } else {
-        surviving.push(edges[i]);
-      }
-    }
-    if (!removedAny) break;
-    edges = surviving;
-  }
-
-  if (edges.length < 3) return [];
-
-  // Build raw offset segment list (straight edges + CW circular arcs at reflex corners)
+  // Build exact envelope primitives: all shifted edges + CW circular arcs at reflex corners
   const rawSegs: Seg2[] = [];
-  const edgeStarts: Pt2[] = new Array(edges.length);
-  const edgeEnds: Pt2[] = new Array(edges.length);
-  const cornerArcs: (Pt2[] | null)[] = new Array(edges.length).fill(null);
+  const minSegLen = Math.min(1e-5, d * 0.01);
 
   for (let i = 0; i < edges.length; i++) {
-    const prevIdx = (i - 1 + edges.length) % edges.length;
-    const prev = edges[prevIdx];
+    const prev = edges[(i - 1 + edges.length) % edges.length];
     const curr = edges[i];
     const c = cross2(prev.dir.x, prev.dir.y, curr.dir.x, curr.dir.y);
 
-    if (c > 1e-6) {
-      // Convex interior corner -> miter intersection
-      const inter = intersectInfiniteLines(prev.a, prev.dir, curr.a, curr.dir);
-      if (inter && dist2(inter, curr.origStart) <= d * 5) {
-        edgeEnds[prevIdx] = inter;
-        edgeStarts[i] = inter;
-      } else {
-        edgeEnds[prevIdx] = prev.b;
-        edgeStarts[i] = curr.a;
-      }
-    } else if (c < -1e-6) {
-      // Reflex (concave / re-entrant) corner -> roll CW around corner vertex at radius d
-      edgeEnds[prevIdx] = prev.b;
-      edgeStarts[i] = curr.a;
+    if (c < -1e-6) {
+      // Reflex (concave / re-entrant) corner -> CW circular arc of radius d around vertex
       const pivot = curr.origStart;
       const a0 = Math.atan2(prev.b.y - pivot.y, prev.b.x - pivot.x);
       const a1 = Math.atan2(curr.a.y - pivot.y, curr.a.x - pivot.x);
@@ -1227,63 +1172,51 @@ function offsetPolygonInward(poly: Pt2[], d: number): Pt2[][] {
       while (sweep > 0) sweep -= 2 * Math.PI;
       while (sweep < -2 * Math.PI) sweep += 2 * Math.PI;
       const steps = Math.max(6, Math.ceil(Math.abs(sweep) / (Math.PI / 18)));
-      const pts: Pt2[] = [];
-      for (let s = 0; s <= steps; s++) {
-        const ang = a0 + (sweep * s) / steps;
-        pts.push({
-          x: pivot.x + d * Math.cos(ang),
-          y: pivot.y + d * Math.sin(ang),
-        });
-      }
-      cornerArcs[i] = pts;
-    } else {
-      edgeEnds[prevIdx] = prev.b;
-      edgeStarts[i] = curr.a;
-    }
-  }
-
-  for (let i = 0; i < edges.length; i++) {
-    const arcPts = cornerArcs[i];
-    if (arcPts && arcPts.length >= 2) {
-      for (let k = 0; k < arcPts.length - 1; k++) {
-        if (dist2(arcPts[k], arcPts[k + 1]) > 1e-6) {
-          rawSegs.push({ a: arcPts[k], b: arcPts[k + 1] });
+      let prevPt = prev.b;
+      for (let s = 1; s <= steps; s++) {
+        const pt: Pt2 =
+          s === steps
+            ? curr.a
+            : {
+                x: pivot.x + d * Math.cos(a0 + (sweep * s) / steps),
+                y: pivot.y + d * Math.sin(a0 + (sweep * s) / steps),
+              };
+        if (dist2(prevPt, pt) > minSegLen) {
+          rawSegs.push({ a: prevPt, b: pt });
+          prevPt = pt;
         }
       }
-    } else {
-      const prevEnd = edgeEnds[(i - 1 + edges.length) % edges.length];
-      if (dist2(prevEnd, edgeStarts[i]) > 1e-5) {
-        rawSegs.push({ a: prevEnd, b: edgeStarts[i] });
-      }
     }
-    if (dist2(edgeStarts[i], edgeEnds[i]) > 1e-6) {
-      rawSegs.push({ a: edgeStarts[i], b: edgeEnds[i] });
+
+    if (dist2(curr.a, curr.b) > minSegLen) {
+      rawSegs.push({ a: curr.a, b: curr.b });
     }
   }
 
   if (rawSegs.length < 3) return [];
 
-  // Split raw segments at any pairwise non-adjacent self-intersections
+  // Split raw segments at ALL pairwise intersections (convex miters, reflex-arc hits, self-intersections)
   const splitParams: number[][] = rawSegs.map(() => [0, 1]);
   for (let i = 0; i < rawSegs.length; i++) {
-    for (let j = i + 2; j < rawSegs.length; j++) {
-      if (i === 0 && j === rawSegs.length - 1) continue;
-      const hit = intersectSegmentsStrict(
+    for (let j = i + 1; j < rawSegs.length; j++) {
+      const hit = intersectSegmentsForSplit(
         rawSegs[i].a,
         rawSegs[i].b,
         rawSegs[j].a,
         rawSegs[j].b
       );
       if (hit) {
-        splitParams[i].push(hit.t);
-        splitParams[j].push(hit.u);
+        if (hit.t > 1e-6 && hit.t < 1 - 1e-6) splitParams[i].push(hit.t);
+        if (hit.u > 1e-6 && hit.u < 1 - 1e-6) splitParams[j].push(hit.u);
       }
     }
   }
 
   // Filter atomic sub-segments: keep only segments strictly inside `poly` at distance >= d - tol
-  const validSegs: Seg2[] = [];
-  const distTol = Math.max(0.08, d * 0.015);
+  let validSegs: Seg2[] = [];
+  const maxArcSagitta = d * (1 - Math.cos(Math.PI / 36));
+  const epsTol = Math.min(2e-3, d * 0.05);
+  const requiredClearance = Math.max(1e-5, d - maxArcSagitta - epsTol);
   for (let i = 0; i < rawSegs.length; i++) {
     const ts = splitParams[i].sort((a, b) => a - b);
     const s = rawSegs[i];
@@ -1299,8 +1232,8 @@ function offsetPolygonInward(poly: Pt2[], d: number): Pt2[][] {
         x: s.a.x + (s.b.x - s.a.x) * t1,
         y: s.a.y + (s.b.y - s.a.y) * t1,
       };
-      if (dist2(p0, p1) < 1e-5) continue;
-      if (isSegmentStrictlySafe(p0, p1, poly, d - distTol)) {
+      if (dist2(p0, p1) < minSegLen) continue;
+      if (isSegmentStrictlySafe(p0, p1, poly, requiredClearance)) {
         validSegs.push({ a: p0, b: p1 });
       }
     }
@@ -1308,10 +1241,36 @@ function offsetPolygonInward(poly: Pt2[], d: number): Pt2[][] {
 
   if (validSegs.length < 3) return [];
 
+  // Prune any dangling dead-end stubs (segments with no incoming or no outgoing neighbor)
+  const joinTol = Math.min(0.01, Math.max(1e-5, d * 0.1));
+  let pruned = true;
+  while (pruned && validSegs.length >= 3) {
+    pruned = false;
+    const next: Seg2[] = [];
+    for (let i = 0; i < validSegs.length; i++) {
+      const seg = validSegs[i];
+      let hasIn = false;
+      let hasOut = false;
+      for (let j = 0; j < validSegs.length; j++) {
+        if (i === j) continue;
+        if (!hasIn && dist2(validSegs[j].b, seg.a) <= joinTol) hasIn = true;
+        if (!hasOut && dist2(seg.b, validSegs[j].a) <= joinTol) hasOut = true;
+        if (hasIn && hasOut) break;
+      }
+      if (hasIn && hasOut) {
+        next.push(seg);
+      } else {
+        pruned = true;
+      }
+    }
+    validSegs = next;
+  }
+
+  if (validSegs.length < 3) return [];
+
   // Chain surviving directed segments head-to-tail into closed CCW loops
   const used = new Array<boolean>(validSegs.length).fill(false);
   const loops: Pt2[][] = [];
-  const joinTol = 0.05;
 
   for (let startIdx = 0; startIdx < validSegs.length; startIdx++) {
     if (used[startIdx]) continue;
@@ -1391,7 +1350,7 @@ function generateClippedScanlines(
   }
 
   const spans: Seg2[] = [];
-  const safeClearance = Math.max(0, minClearance - 0.12);
+  const safeClearance = computeSafeClearance(minClearance);
 
   for (let rawU of scanCoords) {
     // Nudge slightly if aligned with any vertex coordinate to guarantee even crossings
@@ -1541,17 +1500,39 @@ function extractG150ContourPolygon(
       }
 
       if (isArc && hasArc) {
+        const arcI =
+          iWord !== undefined
+            ? localArcDistMode === "abs"
+              ? workOffset.x + iWord * unitScale
+              : iWord * unitScale
+            : undefined;
+        const arcJ =
+          jWord !== undefined
+            ? localArcDistMode === "abs"
+              ? workOffset.y + jWord * unitScale
+              : jWord * unitScale
+            : undefined;
         const arc = computeArcGeometry({
           plane: "G17",
           isClockwise: localMotion === "cw_arc",
           start: { x: curX, y: curY, z: 0 },
           end: { x: nextX, y: nextY, z: 0 },
-          i: iWord !== undefined ? iWord * unitScale : undefined,
-          j: jWord !== undefined ? jWord * unitScale : undefined,
+          i: arcI,
+          j: arcJ,
           radius: rWord !== undefined ? rWord * unitScale : undefined,
           arcDistanceMode: localArcDistMode,
           lineNumber: b.lineNumber,
         });
+        for (const ad of arc.diagnostics) {
+          ctx.addDiagnostic(
+            ad.severity,
+            ad.category,
+            ad.code,
+            ad.lineNumber,
+            ad.message,
+            { position: ad.position }
+          );
+        }
         const steps = Math.max(
           4,
           Math.min(72, Math.ceil(Math.abs(arc.sweepAngle) / (Math.PI / 18)))
@@ -1637,7 +1618,7 @@ function emitSafePocketLevel(
   runScanlines: boolean,
   feedMmPerMin: number
 ): void {
-  const safeClearance = Math.max(0, clearance - 0.12);
+  const safeClearance = computeSafeClearance(clearance);
 
   const transitionTo = (target: Pt2) => {
     const curPt: Pt2 = { x: ctx.currentPos.x, y: ctx.currentPos.y };
@@ -1888,9 +1869,14 @@ function executeG150Pocket(ctx: CycleContext, block: TokenizedBlock): void {
   );
   if (!poly) return;
 
+  // G150 outputs already tool-radius-compensated center paths; clear any G41/G42 on the G150 block
+  // so subsequent retract / program-end moves do not trigger false OFFSET_COMP_UNCANCELLED.
+  modal.cutterComp = "off";
+
   const toolRadius = resolvePocketToolRadius(ctx, dWord);
   const kAllowance = kWord !== undefined ? Math.abs(kWord * unitScale) : 0;
-  const finishLoops = offsetPolygonInward(poly, toolRadius);
+  const finishInset = Math.max(1e-3, toolRadius);
+  const finishLoops = offsetPolygonInward(poly, finishInset);
 
   if (finishLoops.length === 0) {
     ctx.addDiagnostic(
@@ -1903,9 +1889,9 @@ function executeG150Pocket(ctx: CycleContext, block: TokenizedBlock): void {
     return;
   }
 
-  const roughOffset = toolRadius + kAllowance;
+  const roughInset = Math.max(1e-3, toolRadius + kAllowance);
   const roughLoops =
-    kAllowance > 1e-4 ? offsetPolygonInward(poly, roughOffset) : finishLoops;
+    kAllowance > 1e-4 ? offsetPolygonInward(poly, roughInset) : finishLoops;
 
   const scanAlongX = jWord !== undefined && iWord === undefined;
   const rawStep =
@@ -1951,7 +1937,7 @@ function executeG150Pocket(ctx: CycleContext, block: TokenizedBlock): void {
   // Roughing passes at each Z depth level
   const useRough = roughLoops.length > 0;
   const activeLoops = useRough ? roughLoops : finishLoops;
-  const activeClearance = useRough ? roughOffset : toolRadius;
+  const activeClearance = useRough ? roughInset : finishInset;
 
   for (const passZ of zPasses) {
     emitSafePocketLevel(
@@ -1978,7 +1964,7 @@ function executeG150Pocket(ctx: CycleContext, block: TokenizedBlock): void {
       rPlane,
       poly,
       finishLoops,
-      toolRadius,
+      finishInset,
       stepover,
       scanAlongX,
       false,
@@ -2028,8 +2014,12 @@ export function handleMillCycle(ctx: CycleContext): boolean {
     }
   }
 
-  // Bare Siemens MCALL cancels modal cycle
-  if (/^\s*(?:N\d+\s+)?MCALL\s*$/i.test(block.rawLine)) {
+  // Bare Siemens MCALL cancels modal cycle (allow trailing ; or (...) comments)
+  const codeWithoutComments = block.rawLine
+    .replace(/\([^)]*\)/g, " ")
+    .replace(/;.*$/, "")
+    .trim();
+  if (/^(?:N\d+\s+)?MCALL$/i.test(codeWithoutComments)) {
     ctx.modal.cannedCycle = null;
     cycleStateMap.delete(ctx.modal);
     return true;
