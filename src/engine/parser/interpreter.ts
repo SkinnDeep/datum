@@ -14,6 +14,7 @@ import type {
 } from "../types";
 import { computeArcBoundsFromCenter, computeArcGeometry } from "./arcs";
 import { applyCutterCompensation } from "./cutterComp";
+import { handleMillCycle } from "./millCycles";
 import {
   buildSubprogramTable,
   expandSubprogramCalls,
@@ -1267,7 +1268,8 @@ export function parseProgram(
         pushDiag(rt, sev, cat, code, line, msg, extra),
     };
 
-    if (opts.machine === "mill" && hooks?.handleMillCycle?.(cycleCtx)) {
+    const millCycleHandler = hooks?.handleMillCycle ?? handleMillCycle;
+    if (opts.machine === "mill" && millCycleHandler(cycleCtx)) {
       Object.assign(rt.currentPos, cycleCtx.currentPos);
       continue;
     }
