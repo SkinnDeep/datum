@@ -13,6 +13,7 @@ import type {
   WorkOffsetKey,
 } from "../types";
 import { computeArcBoundsFromCenter, computeArcGeometry } from "./arcs";
+import { applyCutterCompensation } from "./cutterComp";
 import {
   buildSubprogramTable,
   expandSubprogramCalls,
@@ -91,6 +92,8 @@ interface InterpreterRuntime {
   reportedLatheZeroOffset: boolean;
   reportedMissingFeed: boolean;
   reportedMissingSpindle: boolean;
+  uncancelledToolChangeLines: number[];
+  programEndLine: number | null;
 }
 
 export function getMachineHome(opts: ParseOptions): Vec3 {
@@ -489,6 +492,9 @@ function applyToolAndOffsetCodes(
     modal.coolant = "off";
   }
 
+  const cancelsCompThisBlock = gCodes.includes(40);
+  let toolChangedThisBlock = false;
+
   const tWord = getWordEntry(block, "T");
   if (block.toolName !== undefined) {
     const prevTool = modal.toolNumber;
@@ -496,6 +502,7 @@ function applyToolAndOffsetCodes(
     rt.stagedTool = found.id;
     modal.toolNumber = found.id;
     if (found.id !== prevTool) {
+      toolChangedThisBlock = true;
       rt.missingG43Reported = false;
       rt.reportedHMismatchKey = null;
     }
@@ -504,6 +511,9 @@ function applyToolAndOffsetCodes(
       const rawVal = Math.trunc(tWord.value);
       const toolId = rawVal >= 100 ? Math.floor(rawVal / 100) : rawVal;
       const offsetNum = rawVal >= 100 ? rawVal % 100 : 0;
+      if (toolId !== modal.toolNumber || offsetNum !== modal.dOffset) {
+        toolChangedThisBlock = true;
+      }
       if (modal.coolant !== "off" && (toolId !== modal.toolNumber || offsetNum > 0)) {
         pushDiag(
           rt,
@@ -522,6 +532,9 @@ function applyToolAndOffsetCodes(
       rt.reportedLatheZeroOffset = false;
     } else if (opts.machine === "lathe") {
       const toolId = Math.trunc(tWord.value);
+      if (toolId !== modal.toolNumber) {
+        toolChangedThisBlock = true;
+      }
       if (modal.coolant !== "off" && toolId !== modal.toolNumber) {
         pushDiag(
           rt,
@@ -542,6 +555,9 @@ function applyToolAndOffsetCodes(
     } else {
       rt.stagedTool = Math.trunc(tWord.value);
       if (dialect.usesSiemensDLengthOffset || dialect.id === "grbl") {
+        if (rt.stagedTool !== modal.toolNumber) {
+          toolChangedThisBlock = true;
+        }
         ensureTool(rt, rt.stagedTool, block.lineNumber);
         modal.toolNumber = rt.stagedTool;
         rt.missingG43Reported = false;
@@ -551,6 +567,7 @@ function applyToolAndOffsetCodes(
   }
 
   if (mCodes.includes(6) && opts.machine === "mill") {
+    toolChangedThisBlock = true;
     if (modal.coolant !== "off") {
       pushDiag(
         rt,
@@ -567,6 +584,10 @@ function applyToolAndOffsetCodes(
       rt.missingG43Reported = false;
       rt.reportedHMismatchKey = null;
     }
+  }
+
+  if (toolChangedThisBlock && modal.cutterComp !== "off" && !cancelsCompThisBlock) {
+    rt.uncancelledToolChangeLines.push(block.lineNumber);
   }
 
   for (const g of gCodes) {
@@ -1167,6 +1188,8 @@ export function parseProgram(
     reportedLatheZeroOffset: false,
     reportedMissingFeed: false,
     reportedMissingSpindle: false,
+    uncancelledToolChangeLines: [],
+    programEndLine: null,
   };
 
   if (!dialect.supportedMachines.includes(opts.machine)) {
@@ -1212,6 +1235,7 @@ export function parseProgram(
     applyFeedSpindleCoolant(rt, block, gCodes, mCodes, unitScale);
 
     if (mCodes.includes(30) || mCodes.includes(2)) {
+      rt.programEndLine = block.lineNumber;
       if (rt.modal.coolant !== "off") {
         pushDiag(
           rt,
@@ -1234,7 +1258,11 @@ export function parseProgram(
       opts,
       currentPos: { ...rt.currentPos },
       emitSegment: (seg) =>
-        rt.segments.push({ ...seg, index: rt.segments.length }),
+        rt.segments.push({
+          ...seg,
+          sourceCutterComp: seg.sourceCutterComp ?? seg.cutterComp,
+          index: rt.segments.length,
+        }),
       addDiagnostic: (sev, cat, code, line, msg, extra) =>
         pushDiag(rt, sev, cat, code, line, msg, extra),
     };
@@ -1295,12 +1323,23 @@ export function parseProgram(
     );
   }
 
-  let finalSegments = rt.segments;
-  if (hooks?.applyCutterComp) {
-    const compResult = hooks.applyCutterComp(rt.segments, opts);
-    finalSegments = compResult.segments;
-    rt.diagnostics.push(...compResult.diagnostics);
-  }
+  const defaultProgramEndLine =
+    rt.programEndLine ??
+    (rawBlocks.length > 0 ? rawBlocks[rawBlocks.length - 1].lineNumber : 1);
+
+  const compResult = hooks?.applyCutterComp
+    ? hooks.applyCutterComp(rt.segments, opts)
+    : applyCutterCompensation(rt.segments, {
+        machine: opts.machine,
+        tools: rt.resolvedTools,
+        cutterCompMode: opts.cutterCompMode,
+        latheTurret: opts.latheTurret,
+        finalCutterComp: rt.modal.cutterComp,
+        programEndLine: defaultProgramEndLine,
+        uncancelledToolChangeLines: rt.uncancelledToolChangeLines,
+      });
+  const finalSegments = compResult.segments;
+  rt.diagnostics.push(...compResult.diagnostics);
 
   const { totalDurationSec, bounds } = computeResultBounds(finalSegments, opts);
   return {
