@@ -1,0 +1,60 @@
+@import "@fontsource-variable/albert-sans";
+@import "@fontsource/ibm-plex-mono/400.css";
+@import "@fontsource/ibm-plex-mono/500.css";
+@import "tailwindcss";
+
+@theme {
+  --color-bg: oklch(0.145 0.006 230);
+  --color-surface: oklch(0.18 0.007 230);
+  --color-surface-elevated: oklch(0.215 0.008 230);
+  --color-border: oklch(0.92 0.004 230 / 0.12);
+  --color-ink: oklch(0.95 0.004 230);
+  --color-ink-muted: oklch(0.68 0.006 230);
+  --color-accent: oklch(0.74 0.12 195);
+  --color-accent-ink: oklch(0.145 0.006 230);
+  --color-crash: oklch(0.65 0.21 25);
+  --color-warn: oklch(0.79 0.15 80);
+  --color-ok: oklch(0.72 0.14 152);
+  --font-sans: "Albert Sans Variable", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100svh;
+    margin: 0;
+    background: var(--color-bg);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  :focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 2px var(--color-bg), 0 0 0 3.5px var(--color-accent);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (hover: hover) {
+  .hover-surface:hover {
+    background-color: var(--color-surface-elevated);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
