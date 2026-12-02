@@ -572,8 +572,10 @@ describe("LatheStockKernel", () => {
       odTool
     );
     expect(arcDiags).toHaveLength(0);
-    // At z = -12.5 (midpoint along Z: dz = -2.5 from center z=-10), x = 20 - sqrt(25 - 6.25) = 20 - 4.330 = 15.67
-    expect(kernel.outerR[sliceIndexAtZ(kernel, -12.5)]).toBeCloseTo(15.67, 1);
+    const arcIdx = sliceIndexAtZ(kernel, -12.5);
+    const arcZc = kernel.zMin + (arcIdx + 0.5) * kernel.dz;
+    const expectedArcR = 20 - Math.sqrt(25 - (arcZc - -10) ** 2);
+    expect(Math.abs(kernel.outerR[arcIdx] - expectedArcR)).toBeLessThan(0.1);
 
     // Turn cylindrical OD to R15 over Z=0..-30, then G76 thread pitch 1.5 mm over Z=-5..-25
     kernel.stepSegment(
@@ -688,5 +690,63 @@ describe("LatheStockKernel", () => {
       }
     }
     expect(hasCrashAttr).toBe(true);
+  });
+
+  it("regression: sub-step size <= dz*0.5 ensures zero skipped slices on 80 mm bar with cornerRadius=0, and catches light 0.02 mm M05/M09 cuts", () => {
+    const kernel = new LatheStockKernel(
+      makeLatheStock({ diameter: 50, length: 80 }),
+      makeWorkholding(),
+      512
+    );
+    const sharpTurn = makeLatheTool({
+      id: 1,
+      type: "lathe_od_turn",
+      cornerRadius: 0,
+    });
+    const sharpThread = makeLatheTool({
+      id: 2,
+      type: "lathe_thread",
+      cornerRadius: 0,
+    });
+
+    // Turn Z=0..-40 on 80mm bar (dz ≈ 0.156 mm < 0.2 mm) with cornerRadius=0
+    kernel.stepSegment(
+      makeLatheSeg({ x: 18, y: 0, z: 0 }, { x: 18, y: 0, z: -40 }, { index: 1 }),
+      sharpTurn
+    );
+    const turnStart = sliceIndexAtZ(kernel, -39.9);
+    const turnEnd = sliceIndexAtZ(kernel, -0.1);
+    for (let i = turnStart; i <= turnEnd; i++) {
+      expect(kernel.outerR[i]).toBeCloseTo(18, 4);
+      expect(kernel.outerMachined[i]).toBe(1);
+    }
+
+    // Thread Z=-5..-25 with cornerRadius=0 and pitch=1.5 mm
+    kernel.stepSegment(
+      makeLatheSeg(
+        { x: 17.2, y: 0, z: -5 },
+        { x: 17.2, y: 0, z: -25 },
+        { index: 2, threadPitchMm: 1.5 }
+      ),
+      sharpThread
+    );
+    const thStart = sliceIndexAtZ(kernel, -24.9);
+    const thEnd = sliceIndexAtZ(kernel, -5.1);
+    for (let i = thStart; i <= thEnd; i++) {
+      expect(kernel.outerR[i]).toBeCloseTo(17.2, 4);
+      expect(kernel.threadPitch[i]).toBeCloseTo(1.5, 4);
+    }
+
+    // Light finishing pass (0.02 mm) with spindle OFF and coolant OFF must still flag
+    const lightDiags = kernel.stepSegment(
+      makeLatheSeg(
+        { x: 17.98, y: 0, z: -26 },
+        { x: 17.98, y: 0, z: -38 },
+        { index: 3, spindleState: "off", coolant: "off" }
+      ),
+      sharpTurn
+    );
+    expect(lightDiags.some((d) => d.code === "CRASH_SPINDLE_OFF_CUT")).toBe(true);
+    expect(lightDiags.some((d) => d.code === "COOLANT_DRY_CUT")).toBe(true);
   });
 });

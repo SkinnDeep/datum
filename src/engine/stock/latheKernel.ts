@@ -486,7 +486,7 @@ export class LatheStockKernel {
     if (seg.isMachineCoord === true) return [];
 
     const diagnostics: Diagnostic[] = [];
-    const maxStepMm = Math.max(this.dz * 0.5, 0.2);
+    const maxStepMm = Math.max(1e-3, Math.min(this.dz * 0.5, 0.2));
     const toolByte = tool.id & 0xff;
     const isRapid = seg.type === "rapid";
     const isCuttingMove = !isRapid;
@@ -614,7 +614,7 @@ export class LatheStockKernel {
         this.threadPitch[i] = 0;
       }
 
-      if (removed > RAPID_TOLERANCE_MM) {
+      if (removed > 1e-3) {
         recordCutDiagnostics(tx, tz, false, i);
       }
     };
@@ -666,7 +666,7 @@ export class LatheStockKernel {
         this.threadPitch[i] = pitchMm;
       }
 
-      if (removed > RAPID_TOLERANCE_MM) {
+      if (removed > 1e-3) {
         recordCutDiagnostics(tx, tz, true, i);
       }
     };
@@ -740,7 +740,7 @@ export class LatheStockKernel {
                 this.innerR[i] = this.outerR[i];
                 this.threadPitch[i] = 0;
               }
-              if (removed > RAPID_TOLERANCE_MM) {
+              if (removed > 1e-3) {
                 recordCutDiagnostics(tx, tz, true, i);
               }
             }
