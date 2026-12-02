@@ -36,6 +36,29 @@
     outline: none;
     box-shadow: 0 0 0 2px var(--color-bg), 0 0 0 3.5px var(--color-accent);
   }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: oklch(0.68 0.006 230 / 0.28) transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  *::-webkit-scrollbar-track,
+  *::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background-color: oklch(0.68 0.006 230 / 0.28);
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: oklch(0.68 0.006 230 / 0.45);
+  }
 }
 
 .tabular-nums {

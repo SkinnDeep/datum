@@ -134,7 +134,8 @@ export function createWorkerMessageHandler(
         err instanceof Error ? err.message : "Unknown worker simulation error";
       post({
         type: "ERROR",
-        requestId: req.requestId,
+        requestId:
+          (req as Partial<WorkerRequest> | undefined)?.requestId ?? -1,
         message,
       });
     }

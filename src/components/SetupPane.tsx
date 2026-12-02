@@ -63,11 +63,12 @@ export function DraftNumberInput({
   }, [formattedValue, focused]);
 
   const commit = (raw: string) => {
-    if (raw.trim() === formattedValue) {
+    const trimmed = raw.trim();
+    if (trimmed === "" || trimmed === formattedValue) {
       setDraft(formattedValue);
       return;
     }
-    const parsed = Number(raw);
+    const parsed = Number(trimmed);
     if (!Number.isFinite(parsed)) {
       setDraft(formattedValue);
       return;

@@ -173,7 +173,7 @@ export function runSimulation(
     opts?: MeshFrameOptions
   ): StockMeshBuffers => {
     const clampedTarget =
-      totalSegments === 0 || targetIndex < 0
+      totalSegments === 0 || !Number.isFinite(targetIndex) || targetIndex < 0
         ? -1
         : Math.min(totalSegments - 1, Math.floor(targetIndex));
 

@@ -452,6 +452,7 @@ describe("MillStockKernel", () => {
     expect(dryWarn).toBeDefined();
     expect(dryWarn!.severity).toBe("warning");
     expect(dryWarn!.category).toBe("coolant");
+    expect(dryWarn!.message).toContain("6061-T6 Aluminum");
 
     const delrinKernel = new MillStockKernel(
       makeBlockStock({ material: "delrin" }),

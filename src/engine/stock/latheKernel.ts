@@ -7,6 +7,7 @@ import type {
   ToolDef,
   WorkholdingConfig,
 } from "../types";
+import { getMaterialLabel } from "./materials";
 
 export type { StockMeshBuffers } from "../types";
 
@@ -551,7 +552,7 @@ export class LatheStockKernel {
           lineNumber: seg.lineNumber,
           segmentIndex: seg.index,
           position: { x: tx, y: 0, z: tz },
-          message: `Cutting ${this.stock.material} with coolant OFF.`,
+          message: `Cutting ${getMaterialLabel(this.stock.material)} with coolant OFF.`,
         });
       }
     };

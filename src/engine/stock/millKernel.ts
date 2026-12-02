@@ -8,6 +8,7 @@ import type {
   Vec3,
   WorkholdingConfig,
 } from "../types";
+import { getMaterialLabel } from "./materials";
 
 export type { StockMeshBuffers } from "../types";
 
@@ -880,7 +881,7 @@ export class MillStockKernel {
                 lineNumber: seg.lineNumber,
                 segmentIndex: seg.index,
                 position: { x, y, z: cutZ },
-                message: `Cutting ${this.stock.material} with coolant OFF.`,
+                message: `Cutting ${getMaterialLabel(this.stock.material)} with coolant OFF.`,
               });
             }
           } else if (isCuttingMove && curH > cutZ) {
@@ -1364,7 +1365,7 @@ export class MillStockKernel {
         lineNumber: seg.lineNumber,
         segmentIndex: seg.index,
         position: dryPos,
-        message: `Cutting ${this.stock.material} with coolant OFF.`,
+        message: `Cutting ${getMaterialLabel(this.stock.material)} with coolant OFF.`,
       });
     }
 

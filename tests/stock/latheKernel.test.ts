@@ -437,7 +437,10 @@ describe("LatheStockKernel", () => {
     ).toBe(true);
     expect(
       m05DryDiags.some(
-        (d) => d.code === "COOLANT_DRY_CUT" && d.severity === "warning"
+        (d) =>
+          d.code === "COOLANT_DRY_CUT" &&
+          d.severity === "warning" &&
+          d.message.includes("4140 Steel")
       )
     ).toBe(true);
 

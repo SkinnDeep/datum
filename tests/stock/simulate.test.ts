@@ -504,4 +504,37 @@ M30
     await expect(f3).rejects.toThrow();
     await expect(client.getFrame(0)).rejects.toThrow();
   });
+
+  it("guards non-finite targetIndex in getMeshAtSegment and malformed requests in worker handler", () => {
+    const cfg = makeMillConfig();
+    const gcode = `
+G90 G21 G17 G54
+T1 M6
+G43 H1
+S8000 M3
+M8
+G0 X0. Y0. Z5.
+G1 Z-3. F400.
+G1 X25. F800.
+G0 Z25.
+M9
+M30
+`;
+    const session = runSimulation(gcode, cfg);
+    const nanMesh = session.getMeshAtSegment(Number.NaN);
+    expect(nanMesh.removedVolumeRatio).toBe(0);
+    const infMesh = session.getMeshAtSegment(Number.POSITIVE_INFINITY);
+    expect(infMesh.removedVolumeRatio).toBe(0);
+
+    const posted: WorkerResponse[] = [];
+    const handle = createWorkerMessageHandler((msg) => {
+      posted.push(msg);
+    });
+    handle(undefined as unknown as WorkerRequest);
+    expect(posted.length).toBe(1);
+    expect(posted[0]).toMatchObject({
+      type: "ERROR",
+      requestId: -1,
+    });
+  });
 });

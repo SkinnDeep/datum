@@ -267,6 +267,13 @@ export function ViewportPane() {
   const unitsCode =
     (state.parseResult?.detectedUnits ?? units) === "in" ? "G20" : "G21";
 
+  const isThreading =
+    activeSeg?.threadPitchMm !== undefined && activeSeg.threadPitchMm > 0;
+
+  const pitchDisplay = isThreading
+    ? formatUnitValue(activeSeg.threadPitchMm!, units)
+    : null;
+
   const feedDisplay = activeSeg
     ? units === "in"
       ? toDisplayUnits(activeSeg.feedMmPerMin, "in").toFixed(1)
@@ -350,10 +357,17 @@ export function ViewportPane() {
           </div>
 
           <div className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[11px]">
-            <span>
-              <span className="text-ink-muted">F</span> {feedDisplay}{" "}
-              <span className="text-ink-muted">{units}/m</span>
-            </span>
+            {pitchDisplay !== null ? (
+              <span>
+                <span className="text-ink-muted">P</span> {pitchDisplay}{" "}
+                <span className="text-ink-muted">{units}/r</span>
+              </span>
+            ) : (
+              <span>
+                <span className="text-ink-muted">F</span> {feedDisplay}{" "}
+                <span className="text-ink-muted">{units}/m</span>
+              </span>
+            )}
             <span
               className={
                 coolantCode === "M9" ? "text-ink-muted" : "text-accent"
@@ -415,6 +429,7 @@ export function ViewportPane() {
                 <button
                   key={opt.value}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => setLatheCutaway(opt.value)}
                   className={`h-6 px-2 font-mono text-[11px] tabular-nums transition-colors duration-150 ease-out cursor-pointer ${
                     idx > 0 ? "border-l border-border" : ""
