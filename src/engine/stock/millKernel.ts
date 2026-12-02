@@ -142,6 +142,121 @@ function circleIntersectsRect(
   return dx * dx + dy * dy < radius * radius - 1e-6;
 }
 
+function segmentIntersectsAABB(
+  sx: number,
+  sy: number,
+  dx: number,
+  dy: number,
+  x0: number,
+  x1: number,
+  y0: number,
+  y1: number
+): number | null {
+  let t0 = 0;
+  let t1 = 1;
+  const clip = (p: number, q: number): boolean => {
+    if (Math.abs(p) <= 1e-12) {
+      return q >= 0;
+    }
+    const r = q / p;
+    if (p < 0) {
+      if (r > t1) return false;
+      if (r > t0) t0 = r;
+    } else {
+      if (r < t0) return false;
+      if (r < t1) t1 = r;
+    }
+    return true;
+  };
+  if (
+    !clip(-dx, sx - x0) ||
+    !clip(dx, x1 - sx) ||
+    !clip(-dy, sy - y0) ||
+    !clip(dy, y1 - sy)
+  ) {
+    return null;
+  }
+  return t0 <= t1 ? t0 : null;
+}
+
+/**
+ * Exact 2D capsule-vs-AABB intersection returning earliest entry t in [0, 1], or null.
+ */
+function segmentHitsRectCapsule(
+  sx: number,
+  sy: number,
+  dx: number,
+  dy: number,
+  radius: number,
+  x0: number,
+  x1: number,
+  y0: number,
+  y1: number
+): number | null {
+  if (circleIntersectsRect(sx, sy, radius, x0, x1, y0, y1)) {
+    return 0;
+  }
+  if (radius <= 0) {
+    return segmentIntersectsAABB(sx, sy, dx, dy, x0, x1, y0, y1);
+  }
+  const rSqLimit = radius * radius - 1e-6;
+  if (rSqLimit <= 0) return null;
+  const rEff = Math.sqrt(rSqLimit);
+
+  let bestT = Infinity;
+  const tX = segmentIntersectsAABB(
+    sx,
+    sy,
+    dx,
+    dy,
+    x0 - rEff,
+    x1 + rEff,
+    y0,
+    y1
+  );
+  if (tX !== null && tX < bestT) bestT = tX;
+  const tY = segmentIntersectsAABB(
+    sx,
+    sy,
+    dx,
+    dy,
+    x0,
+    x1,
+    y0 - rEff,
+    y1 + rEff
+  );
+  if (tY !== null && tY < bestT) bestT = tY;
+
+  const a = dx * dx + dy * dy;
+  if (a > 0) {
+    const inv2A = 0.5 / a;
+    const corners: [number, number][] = [
+      [x0, y0],
+      [x1, y0],
+      [x0, y1],
+      [x1, y1],
+    ];
+    for (let i = 0; i < 4; i++) {
+      const fx = sx - corners[i][0];
+      const fy = sy - corners[i][1];
+      const b = 2 * (fx * dx + fy * dy);
+      const c = fx * fx + fy * fy - rSqLimit;
+      const disc = b * b - 4 * a * c;
+      if (disc > 0) {
+        const sqrtDisc = Math.sqrt(disc);
+        const t0 = (-b - sqrtDisc) * inv2A;
+        const t1 = (-b + sqrtDisc) * inv2A;
+        if (t1 >= 0 && t0 <= 1) {
+          const hit = t0 > 0 ? t0 : 0;
+          if (hit < bestT) bestT = hit;
+        }
+      }
+    }
+  }
+
+  return bestT <= 1 ? bestT : null;
+}
+
 class QuadMeshBuilder {
   private positions: Float32Array;
   private normals: Float32Array;
@@ -278,6 +393,7 @@ export class MillStockKernel {
   readonly xMax: number;
   readonly yMin: number;
   readonly yMax: number;
+  readonly zTop = 0;
   readonly zBottom: number;
   readonly dx: number;
   readonly dy: number;
@@ -401,17 +517,83 @@ export class MillStockKernel {
   ): Diagnostic[] {
     if (seg.isMachineCoord === true) return [];
 
-    const diagnostics: Diagnostic[] = [];
-    const maxStepMm = Math.max(Math.min(this.dx, this.dy) * 0.6, 0.25);
+    const jawEnabled =
+      this.workholding.millViseEnabled && this.workholding.millViseJawHeight > 0;
+    const jawTopZ = this.zBottom + this.workholding.millViseJawHeight;
+    const jawDepth = Math.max(0, this.workholding.millViseJawDepth);
 
+    const isArc =
+      (seg.type === "cw_arc" || seg.type === "ccw_arc") &&
+      seg.arcCenter !== undefined;
+
+    let minZ = Math.min(seg.start.z, seg.end.z);
+    if (isArc && seg.plane !== "G17" && seg.arcCenter !== undefined) {
+      const { u, v } = getPlaneAxes(seg.plane);
+      const cu = seg.arcCenter[u];
+      const cv = seg.arcCenter[v];
+      const r1 = Math.hypot(seg.start[u] - cu, seg.start[v] - cv);
+      const r2 = Math.hypot(seg.end[u] - cu, seg.end[v] - cv);
+      minZ = Math.min(minZ, seg.arcCenter.z - Math.max(r1, r2));
+    }
+
+    // Optimization 1: O(1) above-stock & above-workholding early exit
+    const highestObstacleZ = jawEnabled
+      ? Math.max(this.zTop, jawTopZ)
+      : this.zTop;
+    if (minZ > highestObstacleZ + RAPID_TOLERANCE_MM) {
+      return [];
+    }
+
+    const diagnostics: Diagnostic[] = [];
     const toolR = Math.max(0, tool.diameter * 0.5);
     const holderR = Math.max(0, tool.holderDiameter * 0.5);
-    const maxR = Math.max(toolR, holderR);
+    // Optimization 2: Dynamic holder check pruning
+    const checkHolder = minZ + tool.stickout < this.zTop - RAPID_TOLERANCE_MM;
+    const maxR = checkHolder ? Math.max(toolR, holderR) : toolR;
     const toolRSq = toolR * toolR;
     const holderRSq = holderR * holderR;
+    const maxRSq = maxR * maxR;
     const toolByte = tool.id & 0xff;
     const isRapid = seg.type === "rapid";
     const isCuttingMove = !isRapid;
+    const isFlatTool =
+      tool.type === "flat_endmill" || tool.type === "face_mill";
+
+    // Optimization 4: Exact 1-pass 2D capsule sweep for horizontal linear/rapid flat-bottomed moves
+    if (!isArc && isFlatTool && (seg.type === "rapid" || seg.type === "linear")) {
+      const segDx = seg.end.x - seg.start.x;
+      const segDy = seg.end.y - seg.start.y;
+      const segDz = seg.end.z - seg.start.z;
+      const lenSq = segDx * segDx + segDy * segDy;
+      const horizLen = Math.sqrt(lenSq);
+      if (Math.abs(segDz) < 1e-6 && horizLen > 1e-6) {
+        return this.stepHorizontalFlatCapsule(
+          seg,
+          tool,
+          dryCutAllowed,
+          segDx,
+          segDy,
+          lenSq,
+          horizLen,
+          toolR,
+          holderR,
+          maxR,
+          toolRSq,
+          holderRSq,
+          maxRSq,
+          checkHolder,
+          jawEnabled,
+          jawTopZ,
+          jawDepth,
+          toolByte,
+          isRapid,
+          isCuttingMove,
+          diagnostics
+        );
+      }
+    }
+
+    const maxStepMm = Math.max(Math.min(this.dx, this.dy) * 0.6, 0.25);
     const stepId = ++this.stepCounter;
 
     let rapidCrashDiag: Diagnostic | null = null;
@@ -427,11 +609,6 @@ export class MillStockKernel {
     let workholdingEmitted = false;
     let dryCutEmitted = false;
     let subStepIdx = 0;
-
-    const jawEnabled =
-      this.workholding.millViseEnabled && this.workholding.millViseJawHeight > 0;
-    const jawTopZ = this.zBottom + this.workholding.millViseJawHeight;
-    const jawDepth = Math.max(0, this.workholding.millViseJawDepth);
 
     const samplePoint = (tx: number, ty: number, tz: number): void => {
       const curSubStep = subStepIdx++;
@@ -509,6 +686,11 @@ export class MillStockKernel {
       if (ix0 > ix1 || iy0 > iy1) return;
 
       const holderBottomZ = tz + tool.stickout;
+      const holderCutoffZ = holderBottomZ + RAPID_TOLERANCE_MM;
+      const skipCutoffZ = isRapid ? tz + RAPID_TOLERANCE_MM : tz;
+      const earlySkipZ = checkHolder
+        ? Math.min(skipCutoffZ, holderCutoffZ)
+        : skipCutoffZ;
 
       for (let iy = iy0; iy <= iy1; iy++) {
         const y = this.yMin + (iy + 0.5) * this.dy;
@@ -520,12 +702,17 @@ export class MillStockKernel {
           const idx = rowOffset + ix;
           if (this.activeMask[idx] === 0) continue;
 
+          // Optimization 3: Skip already-cut cells before distance & sqrt math
+          const curH = this.heights[idx];
+          if (curH <= earlySkipZ) continue;
+
           const x = this.xMin + (ix + 0.5) * this.dx;
           const dx = x - tx;
           const rSq = dx * dx + dySq;
+          if (rSq > maxRSq) continue;
 
-          if (rSq <= holderRSq) {
-            if (this.heights[idx] > holderBottomZ + RAPID_TOLERANCE_MM) {
+          if (checkHolder && rSq <= holderRSq) {
+            if (curH > holderCutoffZ) {
               this.crashMask[idx] = 1;
               if (!holderCrashDiag) {
                 holderCrashSubStep = curSubStep;
@@ -551,11 +738,12 @@ export class MillStockKernel {
             }
           }
 
-          if (rSq > toolRSq) continue;
+          if (rSq > toolRSq || curH <= skipCutoffZ) continue;
 
-          const r = Math.sqrt(rSq);
-          const cutZ = tz + toolBottomOffset(r, tool);
-          const curH = this.heights[idx];
+          // Optimization 3: Skip Math.sqrt(rSq) for flat-bottomed tools
+          const cutZ = isFlatTool
+            ? tz
+            : tz + toolBottomOffset(Math.sqrt(rSq), tool);
 
           if (curH > cutZ + RAPID_TOLERANCE_MM) {
             if (this.touchedStep[idx] !== stepId) {
@@ -705,10 +893,7 @@ export class MillStockKernel {
       }
     };
 
-    if (
-      (seg.type === "cw_arc" || seg.type === "ccw_arc") &&
-      seg.arcCenter !== undefined
-    ) {
+    if (isArc && seg.arcCenter !== undefined) {
       const { u, v, w } = getPlaneAxes(seg.plane);
       const cu = seg.arcCenter[u];
       const cv = seg.arcCenter[v];
@@ -759,6 +944,428 @@ export class MillStockKernel {
           seg.start.z + dz * t
         );
       }
+    }
+
+    return diagnostics;
+  }
+
+  private stepHorizontalFlatCapsule(
+    seg: MotionSegment,
+    tool: ToolDef,
+    dryCutAllowed: boolean,
+    segDx: number,
+    segDy: number,
+    lenSq: number,
+    horizLen: number,
+    toolR: number,
+    holderR: number,
+    maxR: number,
+    toolRSq: number,
+    holderRSq: number,
+    maxRSq: number,
+    checkHolder: boolean,
+    jawEnabled: boolean,
+    jawTopZ: number,
+    jawDepth: number,
+    toolByte: number,
+    isRapid: boolean,
+    isCuttingMove: boolean,
+    diagnostics: Diagnostic[]
+  ): Diagnostic[] {
+    const sx = seg.start.x;
+    const sy = seg.start.y;
+    const ex = seg.end.x;
+    const ey = seg.end.y;
+    const tz = seg.end.z;
+    const holderBottomZ = tz + tool.stickout;
+
+    if (jawEnabled) {
+      let jawHitT: number | null = null;
+      if (tz <= jawTopZ) {
+        const t1 = segmentHitsRectCapsule(
+          sx,
+          sy,
+          segDx,
+          segDy,
+          toolR,
+          this.xMin,
+          this.xMax,
+          this.yMin - jawDepth,
+          this.yMin
+        );
+        const t2 = segmentHitsRectCapsule(
+          sx,
+          sy,
+          segDx,
+          segDy,
+          toolR,
+          this.xMin,
+          this.xMax,
+          this.yMax,
+          this.yMax + jawDepth
+        );
+        if (t1 !== null) jawHitT = t1;
+        if (t2 !== null && (jawHitT === null || t2 < jawHitT)) jawHitT = t2;
+      }
+      if (holderBottomZ <= jawTopZ) {
+        const t1 = segmentHitsRectCapsule(
+          sx,
+          sy,
+          segDx,
+          segDy,
+          holderR,
+          this.xMin,
+          this.xMax,
+          this.yMin - jawDepth,
+          this.yMin
+        );
+        const t2 = segmentHitsRectCapsule(
+          sx,
+          sy,
+          segDx,
+          segDy,
+          holderR,
+          this.xMin,
+          this.xMax,
+          this.yMax,
+          this.yMax + jawDepth
+        );
+        if (t1 !== null && (jawHitT === null || t1 < jawHitT)) jawHitT = t1;
+        if (t2 !== null && (jawHitT === null || t2 < jawHitT)) jawHitT = t2;
+      }
+      if (jawHitT !== null) {
+        diagnostics.push({
+          id: `mill_CRASH_WORKHOLDING_${seg.index}_${++this.diagSeq}`,
+          severity: "error",
+          category: "crash",
+          code: "CRASH_WORKHOLDING",
+          lineNumber: seg.lineNumber,
+          segmentIndex: seg.index,
+          position: {
+            x: sx + jawHitT * segDx,
+            y: sy + jawHitT * segDy,
+            z: tz,
+          },
+          message: `Tool ${tool.name} enters vise jaw keep-out zone (Z <= ${jawTopZ.toFixed(2)} mm).`,
+        });
+      }
+    }
+
+    const res = this.resolution;
+    const gridDx = this.dx;
+    const gridDy = this.dy;
+    const xMin = this.xMin;
+    const yMin = this.yMin;
+
+    const ix0 = Math.max(
+      0,
+      Math.floor((Math.min(sx, ex) - maxR - xMin) / gridDx)
+    );
+    const ix1 = Math.min(
+      res - 1,
+      Math.floor((Math.max(sx, ex) + maxR - xMin) / gridDx)
+    );
+    const iy0 = Math.max(
+      0,
+      Math.floor((Math.min(sy, ey) - maxR - yMin) / gridDy)
+    );
+    const iy1 = Math.min(
+      res - 1,
+      Math.floor((Math.max(sy, ey) + maxR - yMin) / gridDy)
+    );
+
+    if (ix0 > ix1 || iy0 > iy1) return diagnostics;
+
+    const invLenSq = 1 / lenSq;
+    const invHorizLen = 1 / horizLen;
+    const clampedCutZ = Math.max(this.zBottom, tz);
+    const rapidCutoffZ = tz + RAPID_TOLERANCE_MM;
+    const holderCutoffZ = holderBottomZ + RAPID_TOLERANCE_MM;
+    const skipCutoffZ = isRapid ? rapidCutoffZ : tz;
+    const earlySkipZ = checkHolder
+      ? Math.min(skipCutoffZ, holderCutoffZ)
+      : skipCutoffZ;
+    const checkDryCut =
+      isCuttingMove &&
+      seg.coolant === "off" &&
+      this.stock.material !== "delrin" &&
+      !this.workholding.dryCutAllowed &&
+      !dryCutAllowed;
+    const checkSpindleOff = isCuttingMove && seg.spindleState === "off";
+    const stickoutLimit = tool.stickout + RAPID_TOLERANCE_MM;
+    const fluteLimit = tool.fluteLength + RAPID_TOLERANCE_MM;
+
+    let bestHolderHitT = Infinity;
+    let bestHolderTie = Infinity;
+    let holderPos: Vec3 | null = null;
+    let holderMsg = "";
+
+    let bestRapidHitT = Infinity;
+    let bestRapidTie = Infinity;
+    let rapidPos: Vec3 | null = null;
+
+    let bestSpindleHitT = Infinity;
+    let bestSpindleTie = Infinity;
+    let spindlePos: Vec3 | null = null;
+
+    let bestFluteErrHitT = Infinity;
+    let bestFluteErrTie = Infinity;
+    let fluteErrPos: Vec3 | null = null;
+    let fluteErrEng = 0;
+
+    let bestFluteWarnHitT = Infinity;
+    let bestFluteWarnTie = Infinity;
+    let fluteWarnPos: Vec3 | null = null;
+    let fluteWarnEng = 0;
+
+    let bestDryHitT = Infinity;
+    let bestDryTie = Infinity;
+    let dryPos: Vec3 | null = null;
+
+    const heights = this.heights;
+    const activeMask = this.activeMask;
+    const machinedMask = this.machinedMask;
+    const crashMask = this.crashMask;
+    const toolIdMask = this.toolIdMask;
+
+    const computeHitEntry = (
+      px: number,
+      py: number,
+      tRaw: number,
+      rSq: number,
+      radSq: number
+    ): [number, number] => {
+      if (tRaw <= 0) {
+        return [0, rSq];
+      }
+      if (tRaw < 1) {
+        const rawHit =
+          tRaw - Math.sqrt(Math.max(0, radSq - rSq)) * invHorizLen;
+        if (rawHit <= 0) {
+          return [0, px * px + py * py];
+        }
+        return [rawHit, rSq];
+      }
+      const cross = px * segDy - py * segDx;
+      const rPerpSq = cross * cross * invLenSq;
+      const rawHit =
+        tRaw - Math.sqrt(Math.max(0, radSq - rPerpSq)) * invHorizLen;
+      if (rawHit <= 0) {
+        return [0, px * px + py * py];
+      }
+      return [rawHit, rPerpSq];
+    };
+
+    for (let iy = iy0; iy <= iy1; iy++) {
+      const y = yMin + (iy + 0.5) * gridDy;
+      const py = y - sy;
+      const eyDy = y - ey;
+      const rowOffset = iy * res;
+
+      for (let ix = ix0; ix <= ix1; ix++) {
+        const idx = rowOffset + ix;
+        if (activeMask[idx] === 0) continue;
+
+        const curH = heights[idx];
+        if (curH <= earlySkipZ) continue;
+
+        const x = xMin + (ix + 0.5) * gridDx;
+        const px = x - sx;
+        const tRaw = (px * segDx + py * segDy) * invLenSq;
+        let rSq: number;
+        if (tRaw <= 0) {
+          rSq = px * px + py * py;
+        } else if (tRaw >= 1) {
+          const exDx = x - ex;
+          rSq = exDx * exDx + eyDy * eyDy;
+        } else {
+          const dcx = px - tRaw * segDx;
+          const dcy = py - tRaw * segDy;
+          rSq = dcx * dcx + dcy * dcy;
+        }
+
+        if (rSq > maxRSq) continue;
+
+        if (checkHolder && rSq <= holderRSq && curH > holderCutoffZ) {
+          crashMask[idx] = 1;
+          const [hHitT, hTie] = computeHitEntry(px, py, tRaw, rSq, holderRSq);
+          if (
+            hHitT < bestHolderHitT ||
+            (hHitT === bestHolderHitT && hTie < bestHolderTie)
+          ) {
+            bestHolderHitT = hHitT;
+            bestHolderTie = hTie;
+            holderPos = { x, y, z: holderBottomZ };
+            holderMsg = `Tool holder (D${tool.holderDiameter.toFixed(1)} mm) collided with uncut stock above stickout (${tool.stickout.toFixed(1)} mm).`;
+          }
+        }
+
+        if (rSq > toolRSq || curH <= skipCutoffZ) continue;
+
+        if (curH > rapidCutoffZ) {
+          heights[idx] = clampedCutZ;
+          machinedMask[idx] = 1;
+          toolIdMask[idx] = toolByte;
+
+          if (isRapid) {
+            crashMask[idx] = 1;
+            const [cHitT, cTie] = computeHitEntry(px, py, tRaw, rSq, toolRSq);
+            if (
+              cHitT < bestRapidHitT ||
+              (cHitT === bestRapidHitT && cTie < bestRapidTie)
+            ) {
+              bestRapidHitT = cHitT;
+              bestRapidTie = cTie;
+              rapidPos = { x, y, z: tz };
+            }
+            continue;
+          }
+
+          let cHitT = -1;
+          let cTie = 0;
+          const ensureCutterHit = () => {
+            if (cHitT < 0) {
+              [cHitT, cTie] = computeHitEntry(px, py, tRaw, rSq, toolRSq);
+            }
+          };
+
+          if (checkSpindleOff) {
+            crashMask[idx] = 1;
+            ensureCutterHit();
+            if (
+              cHitT < bestSpindleHitT ||
+              (cHitT === bestSpindleHitT && cTie < bestSpindleTie)
+            ) {
+              bestSpindleHitT = cHitT;
+              bestSpindleTie = cTie;
+              spindlePos = { x, y, z: tz };
+            }
+          }
+
+          const engagement = curH - tz;
+          if (engagement > stickoutLimit) {
+            crashMask[idx] = 1;
+            ensureCutterHit();
+            if (
+              cHitT < bestFluteErrHitT ||
+              (cHitT === bestFluteErrHitT && cTie < bestFluteErrTie)
+            ) {
+              bestFluteErrHitT = cHitT;
+              bestFluteErrTie = cTie;
+              fluteErrPos = { x, y, z: tz };
+              fluteErrEng = engagement;
+            }
+            if (
+              cHitT < bestHolderHitT ||
+              (cHitT === bestHolderHitT && cTie < bestHolderTie)
+            ) {
+              bestHolderHitT = cHitT;
+              bestHolderTie = cTie;
+              holderPos = { x, y, z: tz };
+              holderMsg = `Cut depth (${engagement.toFixed(2)} mm) exceeded tool stickout (${tool.stickout.toFixed(2)} mm).`;
+            }
+          } else if (engagement > fluteLimit) {
+            ensureCutterHit();
+            if (
+              cHitT < bestFluteWarnHitT ||
+              (cHitT === bestFluteWarnHitT && cTie < bestFluteWarnTie)
+            ) {
+              bestFluteWarnHitT = cHitT;
+              bestFluteWarnTie = cTie;
+              fluteWarnPos = { x, y, z: tz };
+              fluteWarnEng = engagement;
+            }
+          }
+
+          if (checkDryCut) {
+            ensureCutterHit();
+            if (
+              cHitT < bestDryHitT ||
+              (cHitT === bestDryHitT && cTie < bestDryTie)
+            ) {
+              bestDryHitT = cHitT;
+              bestDryTie = cTie;
+              dryPos = { x, y, z: tz };
+            }
+          }
+        } else if (isCuttingMove && curH > tz) {
+          heights[idx] = clampedCutZ;
+          machinedMask[idx] = 1;
+          toolIdMask[idx] = toolByte;
+        }
+      }
+    }
+
+    if (holderPos) {
+      diagnostics.push({
+        id: `mill_CRASH_HOLDER_COLLISION_${seg.index}_${++this.diagSeq}`,
+        severity: "error",
+        category: "crash",
+        code: "CRASH_HOLDER_COLLISION",
+        lineNumber: seg.lineNumber,
+        segmentIndex: seg.index,
+        position: holderPos,
+        message: holderMsg,
+      });
+    }
+    if (rapidPos) {
+      diagnostics.push({
+        id: `mill_CRASH_RAPID_IN_STOCK_${seg.index}_${++this.diagSeq}`,
+        severity: "error",
+        category: "crash",
+        code: "CRASH_RAPID_IN_STOCK",
+        lineNumber: seg.lineNumber,
+        segmentIndex: seg.index,
+        position: rapidPos,
+        message: `G0 rapid move collided with stock at (${rapidPos.x.toFixed(2)}, ${rapidPos.y.toFixed(2)}, ${rapidPos.z.toFixed(2)}).`,
+      });
+    }
+    if (spindlePos) {
+      diagnostics.push({
+        id: `mill_CRASH_SPINDLE_OFF_CUT_${seg.index}_${++this.diagSeq}`,
+        severity: "error",
+        category: "crash",
+        code: "CRASH_SPINDLE_OFF_CUT",
+        lineNumber: seg.lineNumber,
+        segmentIndex: seg.index,
+        position: spindlePos,
+        message: `Cutting move removed stock while spindle was OFF (M05).`,
+      });
+    }
+    if (fluteErrPos) {
+      diagnostics.push({
+        id: `mill_CRASH_FLUTE_DEPTH_EXCEEDED_${seg.index}_${++this.diagSeq}`,
+        severity: "error",
+        category: "crash",
+        code: "CRASH_FLUTE_DEPTH_EXCEEDED",
+        lineNumber: seg.lineNumber,
+        segmentIndex: seg.index,
+        position: fluteErrPos,
+        message: `Axial engagement (${fluteErrEng.toFixed(2)} mm) exceeds tool stickout (${tool.stickout.toFixed(2)} mm).`,
+      });
+    } else if (fluteWarnPos) {
+      diagnostics.push({
+        id: `mill_CRASH_FLUTE_DEPTH_EXCEEDED_${seg.index}_${++this.diagSeq}`,
+        severity: "warning",
+        category: "crash",
+        code: "CRASH_FLUTE_DEPTH_EXCEEDED",
+        lineNumber: seg.lineNumber,
+        segmentIndex: seg.index,
+        position: fluteWarnPos,
+        message: `Axial engagement (${fluteWarnEng.toFixed(2)} mm) exceeds flute length (${tool.fluteLength.toFixed(2)} mm).`,
+      });
+    }
+    if (dryPos) {
+      diagnostics.push({
+        id: `mill_COOLANT_DRY_CUT_${seg.index}_${++this.diagSeq}`,
+        severity: "warning",
+        category: "coolant",
+        code: "COOLANT_DRY_CUT",
+        lineNumber: seg.lineNumber,
+        segmentIndex: seg.index,
+        position: dryPos,
+        message: `Cutting ${this.stock.material} with coolant OFF.`,
+      });
     }
 
     return diagnostics;

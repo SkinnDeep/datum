@@ -624,4 +624,133 @@ describe("MillStockKernel", () => {
     expect(hasMachined).toBe(true);
     expect(hasCrash).toBe(true);
   });
+
+  it("1-pass capsule sweep: horizontal face_mill cut, dry cut, first-entry rapid crash, holder collision, and vise jaw overlap", () => {
+    const stock = makeBlockStock({ width: 100, depth: 100, height: 25 });
+    const kernel = new MillStockKernel(stock, makeWorkholding(), 256);
+    const faceMill = makeTool({
+      id: 7,
+      name: "FACE_MILL_50",
+      type: "face_mill",
+      diameter: 50,
+      fluteLength: 10,
+      stickout: 30,
+      holderDiameter: 60,
+    });
+
+    // 1. Clean diagonal horizontal cut across block with coolant ON
+    const cleanDiags = kernel.stepSegment(
+      makeSeg(
+        { x: -30, y: -20, z: -3 },
+        { x: 30, y: 20, z: -3 },
+        { index: 1, lineNumber: 10 }
+      ),
+      faceMill
+    );
+    expect(cleanDiags).toEqual([]);
+    // Endpoints, midpoint, and outer edge within R=25 should be cut to -3; far corners untouched at 0
+    expect(kernel.getHeightAt(-30, -20)!).toBeCloseTo(-3, 4);
+    expect(kernel.getHeightAt(0, 0)!).toBeCloseTo(-3, 4);
+    expect(kernel.getHeightAt(30, 20)!).toBeCloseTo(-3, 4);
+    expect(kernel.getHeightAt(-45, 45)!).toBe(0);
+    // Check machinedMask and toolIdMask on cut cell
+    const midIdx =
+      Math.floor((0 - kernel.yMin) / kernel.dy) * kernel.resolution +
+      Math.floor((0 - kernel.xMin) / kernel.dx);
+    expect(kernel.machinedMask[midIdx]).toBe(1);
+    expect(kernel.toolIdMask[midIdx]).toBe(7);
+    expect(kernel.crashMask[midIdx]).toBe(0);
+
+    // 2. Dry cut warning on horizontal flat_endmill move (coolant off)
+    const endmill = makeTool({
+      id: 2,
+      name: "ENDMILL_20",
+      type: "flat_endmill",
+      diameter: 20,
+      fluteLength: 15,
+      stickout: 20,
+      holderDiameter: 30,
+    });
+    const dryDiags = kernel.stepSegment(
+      makeSeg(
+        { x: -45, y: 40, z: -2 },
+        { x: 45, y: 40, z: -2 },
+        { coolant: "off", index: 2, lineNumber: 20 }
+      ),
+      endmill
+    );
+    const dryWarn = dryDiags.find((d) => d.code === "COOLANT_DRY_CUT");
+    expect(dryWarn).toBeDefined();
+    expect(dryWarn!.severity).toBe("warning");
+    expect(dryWarn!.position!.z).toBeCloseTo(-2, 4);
+
+    // 3. Rapid crash entering stock from outside (-70, 30) -> (0, 30) at Z=-5:
+    // Block X spans [-50, +50], tool R=10 => earliest entry into uncut stock is near x = -50 (NOT x = 0 or -35)
+    const rapidCrashKernel = new MillStockKernel(
+      makeBlockStock({ width: 100, depth: 100, height: 25 }),
+      makeWorkholding(),
+      256
+    );
+    const rapidDiags = rapidCrashKernel.stepSegment(
+      makeSeg(
+        { x: -70, y: 30, z: -5 },
+        { x: 0, y: 30, z: -5 },
+        { type: "rapid", index: 3, lineNumber: 30 }
+      ),
+      endmill
+    );
+    const rapidCrash = rapidDiags.find((d) => d.code === "CRASH_RAPID_IN_STOCK");
+    expect(rapidCrash).toBeDefined();
+    expect(rapidCrash!.position!.x).toBeLessThan(-49);
+    expect(rapidCrash!.position!.x).toBeGreaterThanOrEqual(-50.5);
+    expect(rapidCrash!.position!.y).toBeCloseTo(30, 0);
+    expect(rapidCrash!.position!.z).toBeCloseTo(-5, 4);
+
+    // 4. Horizontal move with holder colliding with uncut stock (stickout=5, tz=-8 => holderBottom=-3 < 0)
+    const shortEndmill = makeTool({
+      id: 3,
+      type: "flat_endmill",
+      diameter: 10,
+      fluteLength: 5,
+      stickout: 5,
+      holderDiameter: 30,
+    });
+    const holderDiags = rapidCrashKernel.stepSegment(
+      makeSeg(
+        { x: -65, y: -30, z: -8 },
+        { x: -30, y: -30, z: -8 },
+        { index: 4, lineNumber: 40 }
+      ),
+      shortEndmill
+    );
+    const holderCrash = holderDiags.find(
+      (d) => d.code === "CRASH_HOLDER_COLLISION"
+    );
+    expect(holderCrash).toBeDefined();
+    expect(holderCrash!.position!.x).toBeLessThan(-49);
+    expect(holderCrash!.position!.z).toBeCloseTo(-3, 4);
+
+    // 5. Horizontal segment crossing vise jaw keep-out zone when start & end are outside jaw X bounds
+    const jawKernel = new MillStockKernel(
+      makeBlockStock({ width: 100, depth: 100, height: 25 }),
+      makeWorkholding({
+        millViseEnabled: true,
+        millViseJawHeight: 12,
+        millViseJawDepth: 15,
+      }),
+      256
+    );
+    // Jaw spans x in [-50, 50], y in [-65, -50], top at Z = -13. Segment crosses y = -55 from x = -80 to x = 80.
+    const jawDiags = jawKernel.stepSegment(
+      makeSeg(
+        { x: -80, y: -55, z: -15 },
+        { x: 80, y: -55, z: -15 },
+        { index: 5, lineNumber: 50 }
+      ),
+      endmill
+    );
+    const jawCrash = jawDiags.find((d) => d.code === "CRASH_WORKHOLDING");
+    expect(jawCrash).toBeDefined();
+    expect(jawCrash!.position!.x).toBeCloseTo(-60, 0);
+  });
 });
