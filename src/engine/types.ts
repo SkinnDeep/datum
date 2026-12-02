@@ -169,3 +169,13 @@ export interface ParseResult {
   detectedUnits: "mm" | "in" | null;
   lineCount: number;
 }
+
+export interface StockMeshBuffers {
+  positions: Float32Array;
+  normals: Float32Array;
+  colors: Float32Array;
+  machinedAttr: Float32Array;
+  threadAttr?: Float32Array;
+  indices: Uint32Array;
+  removedVolumeRatio: number;
+}
