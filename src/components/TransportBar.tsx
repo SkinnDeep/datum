@@ -219,7 +219,7 @@ export function TransportBar() {
           value={state.speed}
           onChange={(e) => setSpeed(Number(e.target.value) as PlaybackSpeed)}
           title="Playback Speed"
-          className="h-7 border border-border bg-bg px-1.5 font-mono text-xs text-ink tabular-nums cursor-pointer"
+          className="h-7 border border-border bg-bg px-1.5 font-mono text-base min-[960px]:text-xs text-ink tabular-nums cursor-pointer"
         >
           {SPEEDS.map((s) => (
             <option key={s} value={s}>

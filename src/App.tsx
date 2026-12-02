@@ -80,6 +80,7 @@ function WorkbenchShell() {
   // Global keyboard shortcuts (ignored inside CodeMirror or form controls)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
       if (target) {
@@ -88,8 +89,14 @@ function WorkbenchShell() {
           tag === "INPUT" ||
           tag === "TEXTAREA" ||
           tag === "SELECT" ||
+          tag === "BUTTON" ||
+          tag === "A" ||
           target.isContentEditable ||
-          target.closest(".cm-editor")
+          Boolean(
+            target.closest(
+              ".cm-editor, [role='button'], [role='slider'], button, a"
+            )
+          )
         ) {
           return;
         }

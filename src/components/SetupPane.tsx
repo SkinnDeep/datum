@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { RotateCcw } from "lucide-react";
 import type {
   MaterialId,
@@ -29,6 +29,90 @@ const MATERIAL_IDS: MaterialId[] = [
   "delrin",
 ];
 
+interface DraftNumberInputProps {
+  id?: string;
+  formattedValue: string;
+  step: string;
+  min?: number;
+  max?: number;
+  allowNegative?: boolean;
+  ariaLabel?: string;
+  onCommitValue: (nextVal: number) => void;
+  className?: string;
+}
+
+export function DraftNumberInput({
+  id,
+  formattedValue,
+  step,
+  min,
+  max,
+  allowNegative = false,
+  ariaLabel,
+  onCommitValue,
+  className = "",
+}: DraftNumberInputProps) {
+  const [draft, setDraft] = useState(formattedValue);
+  const [focused, setFocused] = useState(false);
+  const skipBlurCommitRef = useRef(false);
+
+  useEffect(() => {
+    if (!focused) {
+      setDraft(formattedValue);
+    }
+  }, [formattedValue, focused]);
+
+  const commit = (raw: string) => {
+    if (raw.trim() === formattedValue) {
+      setDraft(formattedValue);
+      return;
+    }
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) {
+      setDraft(formattedValue);
+      return;
+    }
+    let nextVal = parsed;
+    if (!allowNegative && nextVal < 0) nextVal = 0;
+    if (min !== undefined && nextVal < min) nextVal = min;
+    if (max !== undefined && nextVal > max) nextVal = max;
+    onCommitValue(nextVal);
+  };
+
+  return (
+    <input
+      id={id}
+      type="number"
+      inputMode="decimal"
+      step={step}
+      aria-label={ariaLabel}
+      value={draft}
+      onFocus={() => setFocused(true)}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={() => {
+        setFocused(false);
+        if (skipBlurCommitRef.current) {
+          skipBlurCommitRef.current = false;
+          return;
+        }
+        commit(draft);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          skipBlurCommitRef.current = true;
+          commit(draft);
+          (e.currentTarget as HTMLInputElement).blur();
+        } else if (e.key === "Escape") {
+          skipBlurCommitRef.current = true;
+          setDraft(formattedValue);
+          (e.currentTarget as HTMLInputElement).blur();
+        }
+      }}
+      className={`h-8 w-full border border-border bg-bg px-2 font-mono text-base min-[960px]:text-xs text-ink tabular-nums ${className}`}
+    />
+  );
+}
+
 interface UnitNumberInputProps {
   id?: string;
   valueMm: number;
@@ -52,53 +136,31 @@ export function UnitNumberInput({
   onCommitMm,
   className = "",
 }: UnitNumberInputProps) {
-  const [draft, setDraft] = useState(() => formatDisplayInput(valueMm, units));
-  const [focused, setFocused] = useState(false);
-
-  useEffect(() => {
-    if (!focused) {
-      setDraft(formatDisplayInput(valueMm, units));
-    }
-  }, [valueMm, units, focused]);
-
-  const commit = (raw: string) => {
-    const parsed = Number(raw);
-    if (!Number.isFinite(parsed)) {
-      setDraft(formatDisplayInput(valueMm, units));
-      return;
-    }
-    let nextMm = fromDisplayUnits(parsed, units);
-    if (!allowNegative && nextMm < 0) nextMm = 0;
-    if (minMm !== undefined && nextMm < minMm) nextMm = minMm;
-    if (maxMm !== undefined && nextMm > maxMm) nextMm = maxMm;
-    onCommitMm(nextMm);
-    setDraft(formatDisplayInput(nextMm, units));
-  };
+  const formatted = formatDisplayInput(valueMm, units);
+  const minDisplay =
+    minMm !== undefined ? Number(formatDisplayInput(minMm, units)) : undefined;
+  const maxDisplay =
+    maxMm !== undefined ? Number(formatDisplayInput(maxMm, units)) : undefined;
 
   return (
-    <input
+    <DraftNumberInput
       id={id}
-      type="number"
-      inputMode="decimal"
+      formattedValue={formatted}
       step={units === "in" ? "0.01" : "0.5"}
-      aria-label={ariaLabel}
-      value={draft}
-      onFocus={() => setFocused(true)}
-      onChange={(e) => setDraft(e.target.value)}
-      onBlur={() => {
-        setFocused(false);
-        commit(draft);
-      }}
-      onKeyDown={(e) => {
-        if (e.key === "Enter") {
-          commit(draft);
-          (e.currentTarget as HTMLInputElement).blur();
-        } else if (e.key === "Escape") {
-          setDraft(formatDisplayInput(valueMm, units));
-          (e.currentTarget as HTMLInputElement).blur();
+      min={minDisplay}
+      max={maxDisplay}
+      allowNegative={allowNegative}
+      ariaLabel={ariaLabel}
+      onCommitValue={(val) => {
+        let nextMm = fromDisplayUnits(val, units);
+        if (!allowNegative && nextMm < 0) nextMm = 0;
+        if (minMm !== undefined && nextMm < minMm) nextMm = minMm;
+        if (maxMm !== undefined && nextMm > maxMm) nextMm = maxMm;
+        if (Math.abs(nextMm - valueMm) > 1e-9) {
+          onCommitMm(nextMm);
         }
       }}
-      className={`h-8 w-full border border-border bg-bg px-2 font-mono text-base min-[960px]:text-xs text-ink tabular-nums ${className}`}
+      className={className}
     />
   );
 }

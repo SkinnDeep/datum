@@ -107,22 +107,17 @@ export function IssuesPane() {
             return (
               <div
                 key={diag.id}
-                role="button"
-                tabIndex={0}
-                onClick={() => selectDiagnostic(diag, "code")}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    selectDiagnostic(diag, "code");
-                  }
-                }}
-                className={`relative flex items-stretch gap-2.5 px-3 py-2.5 text-left transition-colors duration-150 ease-out cursor-pointer ${
+                className={`relative flex items-stretch transition-colors duration-150 ease-out ${
                   isSelected ? "bg-surface-elevated" : "bg-bg hover-surface"
                 }`}
               >
                 <span className={`w-0.5 shrink-0 ${barClass}`} />
 
-                <div className="min-w-0 flex-1 space-y-1">
+                <button
+                  type="button"
+                  onClick={() => selectDiagnostic(diag, "code")}
+                  className="min-w-0 flex-1 px-3 py-2.5 text-left space-y-1 cursor-pointer"
+                >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 min-w-0">
                       {renderSeverityIcon(diag.severity)}
@@ -134,31 +129,29 @@ export function IssuesPane() {
                       </span>
                     </div>
 
-                    <div className="flex items-center gap-2 shrink-0">
-                      {diag.position && (
-                        <button
-                          type="button"
-                          title="Focus in 3D Viewport"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            selectDiagnostic(diag, "viewport");
-                          }}
-                          className="flex h-5 items-center gap-1 border border-border bg-surface px-1.5 font-mono text-[10px] text-accent hover-surface cursor-pointer"
-                        >
-                          <Crosshair className="h-2.5 w-2.5" />
-                          <span>3D</span>
-                        </button>
-                      )}
-                      <span className="font-mono text-xs text-ink-muted tabular-nums">
-                        L{diag.lineNumber}
-                      </span>
-                    </div>
+                    <span className="font-mono text-xs text-ink-muted tabular-nums shrink-0">
+                      L{diag.lineNumber}
+                    </span>
                   </div>
 
                   <p className="text-xs leading-relaxed text-ink/90">
                     {diag.message}
                   </p>
-                </div>
+                </button>
+
+                {diag.position && (
+                  <div className="flex items-start py-2.5 pr-3 shrink-0">
+                    <button
+                      type="button"
+                      title="Focus in 3D Viewport"
+                      onClick={() => selectDiagnostic(diag, "viewport")}
+                      className="flex h-6 items-center gap-1 border border-border bg-surface px-1.5 font-mono text-[10px] text-accent hover-surface cursor-pointer"
+                    >
+                      <Crosshair className="h-2.5 w-2.5" />
+                      <span>3D</span>
+                    </button>
+                  </div>
+                )}
               </div>
             );
           })

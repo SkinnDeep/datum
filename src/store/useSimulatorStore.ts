@@ -281,6 +281,64 @@ type Action =
     }
   | { type: "REQUEST_CAMERA_PRESET"; preset: CameraPreset };
 
+function transitionMachine(
+  state: SimulatorState,
+  targetMachine: MachineType,
+  nextDialect: DialectId
+): SimulatorState {
+  const hasMatchingTools = Object.values(state.tools).some((t) =>
+    targetMachine === "lathe"
+      ? t.type.startsWith("lathe_")
+      : !t.type.startsWith("lathe_")
+  );
+  const nextStock: StockConfig =
+    targetMachine === "lathe"
+      ? {
+          ...state.stock,
+          shape: "cylinder",
+          datumPreset: "lathe_front_face",
+        }
+      : {
+          ...state.stock,
+          datumPreset:
+            state.stock.datumPreset === "lathe_front_face"
+              ? "top_center"
+              : state.stock.datumPreset,
+        };
+  const nextWorkholding: WorkholdingConfig =
+    targetMachine === "lathe"
+      ? {
+          ...state.workholding,
+          millViseEnabled: false,
+          latheChuckEnabled: true,
+        }
+      : {
+          ...state.workholding,
+          millViseEnabled: true,
+          latheChuckEnabled: false,
+        };
+
+  return {
+    ...state,
+    machine: targetMachine,
+    dialect: nextDialect,
+    stock: nextStock,
+    workholding: nextWorkholding,
+    tools: hasMatchingTools
+      ? state.tools
+      : defaultToolsForMachine(targetMachine),
+    playing: false,
+    simulating: true,
+    simError: null,
+    cameraPresetRequest: {
+      preset: "iso",
+      seq: (state.cameraPresetRequest?.seq ?? 0) + 1,
+    },
+    simTrigger: state.simTrigger + 1,
+    simDebounceMs: 0,
+  };
+}
+
 function reducer(state: SimulatorState, action: Action): SimulatorState {
   switch (action.type) {
     case "SELECT_SAMPLE": {
@@ -376,56 +434,7 @@ function reducer(state: SimulatorState, action: Action): SimulatorState {
         action.machine === "lathe" && state.dialect === "grbl"
           ? "fanuc"
           : state.dialect;
-      const hasMatchingTools = Object.values(state.tools).some((t) =>
-        action.machine === "lathe"
-          ? t.type.startsWith("lathe_")
-          : !t.type.startsWith("lathe_")
-      );
-      const nextStock: StockConfig =
-        action.machine === "lathe"
-          ? {
-              ...state.stock,
-              shape: "cylinder",
-              datumPreset: "lathe_front_face",
-            }
-          : {
-              ...state.stock,
-              datumPreset:
-                state.stock.datumPreset === "lathe_front_face"
-                  ? "top_center"
-                  : state.stock.datumPreset,
-            };
-      const nextWorkholding: WorkholdingConfig =
-        action.machine === "lathe"
-          ? {
-              ...state.workholding,
-              millViseEnabled: false,
-              latheChuckEnabled: true,
-            }
-          : {
-              ...state.workholding,
-              millViseEnabled: true,
-              latheChuckEnabled: false,
-            };
-      return {
-        ...state,
-        machine: action.machine,
-        dialect: nextDialect,
-        stock: nextStock,
-        workholding: nextWorkholding,
-        tools: hasMatchingTools
-          ? state.tools
-          : defaultToolsForMachine(action.machine),
-        playing: false,
-        simulating: true,
-        simError: null,
-        cameraPresetRequest: {
-          preset: "iso",
-          seq: (state.cameraPresetRequest?.seq ?? 0) + 1,
-        },
-        simTrigger: state.simTrigger + 1,
-        simDebounceMs: 0,
-      };
+      return transitionMachine(state, action.machine, nextDialect);
     }
 
     case "SET_DIALECT": {
@@ -433,28 +442,12 @@ function reducer(state: SimulatorState, action: Action): SimulatorState {
       const nextMachine = cfg.supportedMachines.includes(state.machine)
         ? state.machine
         : cfg.supportedMachines[0];
-      const machineChanged = nextMachine !== state.machine;
+      if (nextMachine !== state.machine) {
+        return transitionMachine(state, nextMachine, action.dialect);
+      }
       return {
         ...state,
         dialect: action.dialect,
-        machine: nextMachine,
-        stock: machineChanged
-          ? {
-              ...state.stock,
-              datumPreset:
-                nextMachine === "mill" &&
-                state.stock.datumPreset === "lathe_front_face"
-                  ? "top_center"
-                  : state.stock.datumPreset,
-            }
-          : state.stock,
-        workholding: machineChanged
-          ? {
-              ...state.workholding,
-              millViseEnabled: nextMachine === "mill",
-              latheChuckEnabled: nextMachine === "lathe",
-            }
-          : state.workholding,
         playing: false,
         simulating: true,
         simError: null,
@@ -879,6 +872,8 @@ export function SimulatorProvider({ children }: { children: ReactNode }) {
       const client = workerRef.current;
       if (!client) return;
       const cur = stateRef.current;
+      const simColorByTool = cur.colorByTool;
+      const simCutaway = cur.latheCutaway;
       dispatch({ type: "SIM_START" });
       hasActiveSessionRef.current = false;
 
@@ -896,8 +891,8 @@ export function SimulatorProvider({ children }: { children: ReactNode }) {
             resolution: cur.resolution,
           },
           {
-            colorByTool: cur.colorByTool,
-            cutaway: cur.latheCutaway,
+            colorByTool: simColorByTool,
+            cutaway: simCutaway,
           }
         )
         .then((res) => {
@@ -905,7 +900,7 @@ export function SimulatorProvider({ children }: { children: ReactNode }) {
           hasActiveSessionRef.current = true;
           lastRequestedFrameKeyRef.current = `${
             res.totalSegments > 0 ? res.totalSegments - 1 : -1
-          }:${cur.colorByTool}:${cur.latheCutaway}`;
+          }:${simColorByTool}:${simCutaway}`;
           dispatch({
             type: "SIM_SUCCESS",
             parseResult: res.parseResult,

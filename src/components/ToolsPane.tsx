@@ -5,7 +5,7 @@ import {
   toDisplayUnits,
   useSimulatorStore,
 } from "../store/useSimulatorStore";
-import { UnitNumberInput } from "./SetupPane";
+import { DraftNumberInput, UnitNumberInput } from "./SetupPane";
 
 const MILL_TOOL_TYPES: { value: ToolType; label: string }[] = [
   { value: "flat_endmill", label: "Flat Endmill" },
@@ -75,7 +75,7 @@ function ToolBlueprintSvg({
     const holderPx = Math.max(barPx + 8, Math.min(68, holderDia * 1.3));
     const stickPx = Math.max(36, Math.min(130, stickout * scaleX));
     const cy = 78;
-    const tipX = 72;
+    const tipX = 82;
     const holderX = tipX + stickPx;
     const grooveW = Math.max(4, Math.min(20, (tool.grooveWidth ?? 3) * 2.4));
 
@@ -182,15 +182,15 @@ function ToolBlueprintSvg({
 
         {/* Shank Diameter Ø dimension (left) */}
         <line
-          x1="44"
+          x1="68"
           y1={cy - barPx / 2}
-          x2="44"
+          x2="68"
           y2={cy + barPx / 2}
           stroke="var(--color-accent)"
           strokeWidth="1"
         />
         <line
-          x1="40"
+          x1="64"
           y1={cy - barPx / 2}
           x2={tipX + 12}
           y2={cy - barPx / 2}
@@ -198,7 +198,7 @@ function ToolBlueprintSvg({
           strokeWidth="1"
         />
         <line
-          x1="40"
+          x1="64"
           y1={cy + barPx / 2}
           x2={tipX + 12}
           y2={cy + barPx / 2}
@@ -206,8 +206,9 @@ function ToolBlueprintSvg({
           strokeWidth="1"
         />
         <text
-          x="10"
+          x="61"
           y={cy + 3}
+          textAnchor="end"
           fill="var(--color-ink)"
           fontSize="10"
           fontFamily="var(--font-mono)"
@@ -863,22 +864,18 @@ export function ToolsPane() {
                 >
                   Point / Taper (°)
                 </label>
-                <input
+                <DraftNumberInput
                   id="tool-angle"
-                  type="number"
+                  formattedValue={String(activeTool.taperAngleDeg ?? 118)}
+                  step="1"
                   min={15}
                   max={175}
-                  step={1}
-                  value={activeTool.taperAngleDeg ?? 118}
-                  onChange={(e) => {
-                    const deg = Number(e.target.value);
-                    if (Number.isFinite(deg)) {
-                      patchTool({
-                        taperAngleDeg: Math.min(175, Math.max(15, deg)),
-                      });
+                  onCommitValue={(deg) => {
+                    const clamped = Math.min(175, Math.max(15, deg));
+                    if (clamped !== (activeTool.taperAngleDeg ?? 118)) {
+                      patchTool({ taperAngleDeg: clamped });
                     }
                   }}
-                  className="h-8 w-full border border-border bg-bg px-2 font-mono text-base min-[960px]:text-xs text-ink tabular-nums"
                 />
               </div>
             )}

@@ -128,7 +128,7 @@ export function TopBar() {
           value={state.dialect}
           onChange={(e) => setDialect(e.target.value as DialectId)}
           title={DIALECTS[state.dialect].description}
-          className="h-7 w-[72px] sm:w-[138px] shrink-0 border border-border bg-bg px-1.5 text-xs text-ink truncate cursor-pointer"
+          className="h-7 w-[72px] sm:w-[138px] shrink-0 border border-border bg-bg px-1.5 text-base min-[960px]:text-xs text-ink truncate cursor-pointer"
         >
           {DIALECT_ORDER.map((id) => {
             const d = DIALECTS[id];
@@ -152,7 +152,7 @@ export function TopBar() {
               selectSample(e.target.value);
             }
           }}
-          className="h-7 min-w-0 flex-1 max-w-[100px] sm:max-w-[220px] border border-border bg-bg px-1.5 text-xs text-ink truncate cursor-pointer"
+          className="h-7 min-w-0 flex-1 max-w-[100px] sm:max-w-[220px] border border-border bg-bg px-1.5 text-base min-[960px]:text-xs text-ink truncate cursor-pointer"
         >
           {state.activeSampleId === "custom" && (
             <option value="custom">Custom Program</option>
