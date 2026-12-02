@@ -14,6 +14,7 @@ import type {
 } from "../types";
 import { computeArcBoundsFromCenter, computeArcGeometry } from "./arcs";
 import { applyCutterCompensation } from "./cutterComp";
+import { handleLatheCycle } from "./latheCycles";
 import { handleMillCycle } from "./millCycles";
 import {
   buildSubprogramTable,
@@ -1273,11 +1274,12 @@ export function parseProgram(
       Object.assign(rt.currentPos, cycleCtx.currentPos);
       continue;
     }
-    if (opts.machine === "lathe" && hooks?.handleLatheCycle) {
-      const nextIdx = hooks.handleLatheCycle(cycleCtx);
-      if (nextIdx !== null) {
+    const latheCycleHandler = hooks?.handleLatheCycle ?? handleLatheCycle;
+    if (opts.machine === "lathe") {
+      const extraConsumed = latheCycleHandler(cycleCtx);
+      if (extraConsumed !== null) {
         Object.assign(rt.currentPos, cycleCtx.currentPos);
-        i = nextIdx;
+        i += Math.max(0, extraConsumed);
         continue;
       }
     }
