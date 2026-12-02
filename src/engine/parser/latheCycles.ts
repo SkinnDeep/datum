@@ -62,6 +62,18 @@ function getGCodes(block: TokenizedBlock): number[] {
   return codes;
 }
 
+function findNextNonEmptyBlock(
+  blocks: TokenizedBlock[],
+  afterIndex: number
+): { block: TokenizedBlock; extraOffset: number } | null {
+  for (let j = afterIndex + 1; j < blocks.length; j++) {
+    const b = blocks[j];
+    if (b.isEmpty || b.isPercent) continue;
+    return { block: b, extraOffset: j - afterIndex };
+  }
+  return null;
+}
+
 function getUnitScale(modal: ModalState): number {
   return modal.units === "in" ? MM_PER_INCH : 1;
 }
@@ -518,6 +530,17 @@ function parseProfileGeometry(
         lineNumber: blk.lineNumber,
       });
 
+      for (const ad of arc.diagnostics) {
+        ctx.addDiagnostic(
+          ad.severity,
+          ad.category,
+          ad.code,
+          ad.lineNumber,
+          ad.message,
+          { position: ad.position }
+        );
+      }
+
       const sampled: Pt2[] = [{ x: curX, z: curZ }];
       const numSamples = Math.max(
         8,
@@ -546,8 +569,13 @@ function parseProfileGeometry(
         sampled,
       });
 
-      if (contour.length === 0) contour.push({ x: curX, z: curZ });
-      for (let s = 1; s < sampled.length; s++) contour.push(sampled[s]);
+      // Build roughing contour starting from N(P) endpoint (steps[0].end), not startPos
+      if (contour.length === 0) {
+        if (steps.length === 1) contour.push({ x: nextX, z: nextZ });
+        else contour.push(...sampled);
+      } else {
+        for (let s = 1; s < sampled.length; s++) contour.push(sampled[s]);
+      }
     } else {
       steps.push({
         lineNumber: blk.lineNumber,
@@ -560,7 +588,6 @@ function parseProfileGeometry(
           { x: nextX, z: nextZ },
         ],
       });
-      if (contour.length === 0) contour.push({ x: curX, z: curZ });
       contour.push({ x: nextX, z: nextZ });
     }
 
@@ -733,8 +760,8 @@ function resolveG71OrG72Params(
 
   if (!hasPQ && !hasLinuxQ) {
     // Expect Fanuc 2-block format
-    const nextBlock = ctx.blocks[ctx.index + 1];
-    if (!nextBlock) {
+    const foundNext = findNextNonEmptyBlock(ctx.blocks, ctx.index);
+    if (!foundNext) {
       ctx.addDiagnostic(
         "error",
         "syntax",
@@ -745,6 +772,7 @@ function resolveG71OrG72Params(
       return null;
     }
 
+    const nextBlock = foundNext.block;
     applyBlockFeedUpdate(ctx, nextBlock);
     const docWord = cycleNum === 71 ? getWord(block, "U") : getWord(block, "W");
     const rWord = getWord(block, "R");
@@ -752,7 +780,7 @@ function resolveG71OrG72Params(
     const wFinWord = getWord(nextBlock, "W");
 
     return {
-      headerExtra: 1,
+      headerExtra: foundNext.extraOffset,
       depthOfCut:
         docWord !== undefined && Math.abs(docWord) > EPS
           ? Math.abs(docWord) * unitScale
@@ -1151,12 +1179,18 @@ function executeG72Cycle(ctx: CycleContext, block: TokenizedBlock): number {
         feedMmPerMin: params.feedMmPerMin,
       });
 
-      const retX = iv.stop - dirX * params.retract;
+      const retX = Math.abs(iv.stop - iv.enter) > params.retract
+        ? iv.stop - dirX * params.retract
+        : (iv.enter + iv.stop) / 2;
       const retZ = levelZ - dirZ * params.retract;
       emitLatheMove(ctx, block.lineNumber, "linear", retX, retZ, "G72", {
         feedMmPerMin: params.feedMmPerMin,
       });
-      emitLatheMove(ctx, block.lineNumber, "rapid", startX, retZ, "G72");
+      if (intervals.length > 1 || !startsAtOuter) {
+        emitLatheMove(ctx, block.lineNumber, "rapid", retX, safeClearZ, "G72");
+      } else {
+        emitLatheMove(ctx, block.lineNumber, "rapid", startX, retZ, "G72");
+      }
     }
   }
 
@@ -1273,8 +1307,8 @@ function resolveG74OrG75Params(
   if (!hasCoordsOrSteps) {
     const rBlock1 = getWord(block, "R");
     if (rBlock1 !== undefined) retract = Math.abs(rBlock1) * unitScale;
-    const nextBlock = ctx.blocks[ctx.index + 1];
-    if (!nextBlock) {
+    const foundNext = findNextNonEmptyBlock(ctx.blocks, ctx.index);
+    if (!foundNext) {
       ctx.addDiagnostic(
         "error",
         "syntax",
@@ -1284,8 +1318,8 @@ function resolveG74OrG75Params(
       );
       return null;
     }
-    paramBlock = nextBlock;
-    extraConsumed = 1;
+    paramBlock = foundNext.block;
+    extraConsumed = foundNext.extraOffset;
     applyBlockFeedUpdate(ctx, paramBlock);
   } else {
     const dWord = getWord(block, "D");
@@ -1507,8 +1541,8 @@ function executeG76Cycle(ctx: CycleContext, block: TokenizedBlock): number {
     const r1Word = getWord(block, "R");
     if (r1Word !== undefined) finishAllow = Math.abs(r1Word) * unitScale;
 
-    const nextBlock = ctx.blocks[ctx.index + 1];
-    if (!nextBlock) {
+    const foundNext = findNextNonEmptyBlock(ctx.blocks, ctx.index);
+    if (!foundNext) {
       ctx.addDiagnostic(
         "error",
         "syntax",
@@ -1518,8 +1552,8 @@ function executeG76Cycle(ctx: CycleContext, block: TokenizedBlock): number {
       );
       return 0;
     }
-    paramBlock = nextBlock;
-    extraConsumed = 1;
+    paramBlock = foundNext.block;
+    extraConsumed = foundNext.extraOffset;
     applyBlockFeedUpdate(ctx, paramBlock);
 
     threadDepth = parseFanucMicronOrUnit(
@@ -1680,7 +1714,7 @@ export function handleLatheCycle(ctx: CycleContext): number | null {
   ) {
     if (gCodes.includes(4)) return null;
     const hasCoords = block.words.some((w) =>
-      ["X", "U", "Z", "W", "R", "F", "E"].includes(w.letter)
+      ["X", "U", "Z", "W", "R"].includes(w.letter)
     );
     if (!hasCoords) return null;
     executeSystemABoxPass(ctx, block, null);

@@ -165,6 +165,27 @@ describe("lathe canned cycles", () => {
       expect(g90Segs[5].end.x).toBeCloseTo(21, 4);
       expect(g90Segs[5].end.z).toBeCloseTo(-30, 4);
 
+      // Feed-only line inside modal G90 updates feed without adding an extra cut pass
+      const feedOnlyRes = parseProgram(
+        [
+          "G21 G18 G99",
+          "T0101",
+          "G97 S1200 M3",
+          "G0 X54 Z2",
+          "G90 X48 Z-30 F0.25",
+          "F0.15",
+          "X42",
+          "G0 X60 Z5",
+          "M30",
+        ].join("\n"),
+        makeOpts("fanuc")
+      );
+      expect(getCycleSegs(feedOnlyRes.segments, "G90")).toHaveLength(8);
+      expect(getCycleSegs(feedOnlyRes.segments, "G90")[5].feedMmPerMin).toBeCloseTo(
+        0.15 * 1200,
+        2
+      );
+
       // Last segment is G0 X60 Z5 (cancelled G90)
       const lastSeg = res.segments[res.segments.length - 1];
       expect(lastSeg.cycleTag).toBeUndefined();
@@ -493,6 +514,48 @@ describe("lathe canned cycles", () => {
       const maxIdX = Math.max(...idSegs.map((s) => Math.max(s.start.x, s.end.x)));
       expect(maxIdX).toBeLessThanOrEqual(15 - 0.2 + 1e-3);
     });
+
+    it("roughs Z=2..0 cleanly without phantom diagonal when startPos differs from N(P) in both X and Z (and skips comments between 2-block G71)", () => {
+      const src = [
+        "G21 G18 G99",
+        "T0101",
+        "G97 S1200 M3",
+        "G0 X50 Z2",
+        "G71 U2.0 R0.5",
+        "(SECOND BLOCK COMMENT)",
+        "G71 P100 Q200 U0.4 W0.1 F0.2",
+        "N100 G0 X40 Z0",
+        "G1 X26 Z-20",
+        "N200 G1 X36 Z-30",
+        "M30",
+      ].join("\n");
+
+      const res = parseProgram(src, makeOpts("fanuc"));
+      expect(res.diagnostics.filter((d) => d.severity === "error")).toHaveLength(0);
+
+      const g71Segs = getCycleSegs(res.segments, "G71");
+      // Roughing passes at r=23 and r=21 (above Ø40 rim) must cut all the way across Z=2..0
+      const topPasses = g71Segs.filter(
+        (s) =>
+          s.type === "linear" &&
+          Math.abs(s.start.x - s.end.x) < 1e-4 &&
+          s.end.x > 20.5 &&
+          s.start.z >= 1.9 &&
+          s.end.z <= -29
+      );
+      expect(topPasses.length).toBeGreaterThanOrEqual(2);
+
+      // Semi-finish must NOT emit a diagonal linear cut from startPos (25, 2) to N100 (20.2, 0)
+      const phantomDiag = g71Segs.find(
+        (s) =>
+          s.type === "linear" &&
+          Math.abs(s.start.x - 25) < 0.1 &&
+          Math.abs(s.start.z - 2) < 0.1 &&
+          Math.abs(s.end.x - 20.2) < 0.1 &&
+          Math.abs(s.end.z - 0) < 0.1
+      );
+      expect(phantomDiag).toBeUndefined();
+    });
   });
 
   describe("G72 face roughing, G74 peck drilling, G75 grooving, G76 threading", () => {
@@ -534,6 +597,34 @@ describe("lathe canned cycles", () => {
       const haasRes = parseProgram(haasSrc, makeOpts("haas"));
       expect(haasRes.diagnostics.filter((d) => d.severity === "error")).toHaveLength(0);
       expect(getCycleSegs(haasRes.segments, "G72").length).toBeGreaterThan(6);
+
+      // Non-monotonic G72 face pocket (X50 Z0 -> X36 Z-8 -> X24 Z-2): retract must clear safeClearZ=2.5 before rapid in X
+      const pocketFaceSrc = [
+        "G21 G18 G99",
+        "T0101",
+        "G97 S1200 M3",
+        "G0 X54 Z2",
+        "G72 W1.5 R0.5",
+        "G72 P100 Q200 U0.4 W0.2 F0.2",
+        "N100 G0 X50 Z0",
+        "G1 X36 Z-8",
+        "N200 G1 X24 Z-2",
+        "M30",
+      ].join("\n");
+
+      const pfRes = parseProgram(pocketFaceSrc, makeOpts("fanuc"));
+      expect(pfRes.diagnostics.filter((d) => d.severity === "error")).toHaveLength(0);
+      const pfSegs = getCycleSegs(pfRes.segments, "G72");
+      // Pocket passes below Z=-2 (levelZ < -2) must retract to safeClearZ (2.5) before any X rapid across shoulders
+      const unsafeXRapids = pfSegs.filter(
+        (s) =>
+          s.type === "rapid" &&
+          Math.abs(s.start.x - s.end.x) > 0.5 &&
+          s.start.z < 0 &&
+          s.end.z < 0
+      );
+      expect(unsafeXRapids).toHaveLength(0);
+      expect(pfSegs.some((s) => s.type === "rapid" && Math.abs(s.end.z - 2.5) < 1e-3)).toBe(true);
     });
 
     it("executes G74 Z-axis peck drilling at X0 (Fanuc 2-block and Haas 1-block)", () => {
