@@ -103,6 +103,29 @@ describe("Viewport materials", () => {
     expect(MATERIAL_PRESETS.delrin.machinedMetalness).toBe(0);
     mgr.dispose();
   });
+
+  it("patches Standard shader without referencing normalMatrix in fragment shader", () => {
+    const mgr = new StockMaterialManager("al6061");
+    const shader = {
+      uniforms: {},
+      vertexShader: THREE.ShaderLib.standard.vertexShader,
+      fragmentShader: THREE.ShaderLib.standard.fragmentShader,
+    } as Parameters<THREE.Material["onBeforeCompile"]>[0];
+
+    mgr.material.onBeforeCompile(shader, {} as THREE.WebGLRenderer);
+
+    expect(shader.vertexShader).toContain("varying vec3 vSpindleAxisView;");
+    expect(shader.vertexShader).toContain(
+      "vSpindleAxisView = normalize(normalMatrix * vec3(0.0, 0.0, 1.0));"
+    );
+    expect(shader.fragmentShader).toContain("varying vec3 vSpindleAxisView;");
+    expect(shader.fragmentShader).toContain("normalize(vSpindleAxisView)");
+    expect(shader.fragmentShader).not.toContain("normalMatrix");
+    expect(shader.vertexShader).not.toContain("vLocalNormal");
+    expect(shader.fragmentShader).not.toContain("vLocalNormal");
+
+    mgr.dispose();
+  });
 });
 
 describe("ToolMeshController", () => {

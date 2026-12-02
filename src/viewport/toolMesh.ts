@@ -424,13 +424,13 @@ export class ToolMeshController {
       const tipGeo = new THREE.BoxGeometry(5.5, 2.2, gw);
       this.geometries.push(tipGeo);
       const tip = new THREE.Mesh(tipGeo, this.materials.insertGold);
-      tip.position.set(2.75, 0, -gw * 0.5);
+      tip.position.set(2.75, 0, gw * 0.5);
       this.spinGroup.add(tip);
 
       const bladeGeo = new THREE.BoxGeometry(16, 2.4, Math.max(gw * 0.9, 2.2));
       this.geometries.push(bladeGeo);
       const blade = new THREE.Mesh(bladeGeo, this.materials.carbide);
-      blade.position.set(10, 0, -gw * 0.5);
+      blade.position.set(10, 0, gw * 0.5);
       this.spinGroup.add(blade);
     } else if (tool.type === "lathe_thread") {
       const insGeo = new THREE.ConeGeometry(3.2, 6.5, 4);

@@ -238,7 +238,7 @@ export class StockMaterialManager {
       envMapIntensity: 1.05,
     });
 
-    mat.customProgramCacheKey = () => "datum-stock-pbr-v1";
+    mat.customProgramCacheKey = () => "datum-stock-pbr-v2";
     const uniforms = this.uniforms;
 
     mat.onBeforeCompile = (shader) => {
@@ -258,7 +258,7 @@ attribute float aThread;
 varying float vMachined;
 varying float vThread;
 varying vec3 vLocalPos;
-varying vec3 vLocalNormal;
+varying vec3 vSpindleAxisView;
 ` +
         shader.vertexShader.replace(
           "#include <begin_vertex>",
@@ -266,7 +266,7 @@ varying vec3 vLocalNormal;
 vMachined = aMachined;
 vThread = aThread;
 vLocalPos = position;
-vLocalNormal = normal;`
+vSpindleAxisView = normalize(normalMatrix * vec3(0.0, 0.0, 1.0));`
         );
 
       shader.fragmentShader =
@@ -282,7 +282,7 @@ uniform float uThreadBumpStrength;
 varying float vMachined;
 varying float vThread;
 varying vec3 vLocalPos;
-varying vec3 vLocalNormal;
+varying vec3 vSpindleAxisView;
 ` +
         shader.fragmentShader
           .replace(
@@ -349,7 +349,7 @@ if (vMachined < -0.5) {
             "#include <normal_fragment_maps>",
             `#include <normal_fragment_maps>
 if (vThread > 0.001) {
-  vec3 spindleAxisView = normalize(normalMatrix * vec3(0.0, 0.0, 1.0));
+  vec3 spindleAxisView = normalize(vSpindleAxisView);
   normal = normalize(normal + spindleAxisView * (datumThreadDeriv * uThreadBumpStrength));
 }`
           )

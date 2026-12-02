@@ -24,6 +24,8 @@ export interface ToolpathOptions {
   showRapids: boolean;
   colorByTool: boolean;
   crashSegmentIndices?: Set<number>;
+  machine?: MachineType;
+  latheTurret?: "rear" | "front";
 }
 
 /**
@@ -232,9 +234,45 @@ export class SceneController {
     this.stockRadiusWorld = Math.max(18, radius);
   }
 
+  private unmountRenderer(): void {
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+
+    if (this.motionMediaQuery) {
+      this.motionMediaQuery.removeEventListener("change", this.onMotionChange);
+      this.motionMediaQuery = null;
+    }
+
+    this.controls?.dispose();
+    this.controls = null;
+
+    this.scene.environment = null;
+    this.envRenderTarget?.dispose();
+    this.envRenderTarget = null;
+
+    if (this.renderer) {
+      const canvas = this.renderer.domElement;
+      this.renderer.dispose();
+      if (canvas.parentElement) {
+        canvas.parentElement.removeChild(canvas);
+      }
+      this.renderer = null;
+    }
+
+    this.container = null;
+  }
+
   mount(container: HTMLElement): void {
     if (this.disposed) return;
     if (this.container === container && this.renderer) return;
+    if (this.renderer) {
+      this.unmountRenderer();
+    }
 
     this.container = container;
 
@@ -537,13 +575,20 @@ export class SceneController {
     opts: ToolpathOptions
   ): void {
     if (this.disposed) return;
+    if (opts.machine) {
+      this.syncMachine(opts.machine);
+    }
+    if (opts.latheTurret) {
+      this.currentLatheTurret = opts.latheTurret;
+    }
+    const machine = opts.machine ?? this.currentMachine;
+    const turret = opts.latheTurret ?? this.currentLatheTurret;
     this.toolpathController.update(segments, currentIndex, {
       showToolpath: opts.showToolpath,
       showRapids: opts.showRapids,
       colorByTool: opts.colorByTool,
       crashSegmentIndices: opts.crashSegmentIndices,
-      flipLatheArcHandedness:
-        this.currentMachine === "lathe" && this.currentLatheTurret === "front",
+      flipLatheArcHandedness: machine === "lathe" && turret === "front",
     });
   }
 
@@ -748,21 +793,7 @@ export class SceneController {
     if (this.disposed) return;
     this.disposed = true;
 
-    if (this.rafId !== null) {
-      cancelAnimationFrame(this.rafId);
-      this.rafId = null;
-    }
-
-    this.resizeObserver?.disconnect();
-    this.resizeObserver = null;
-
-    if (this.motionMediaQuery) {
-      this.motionMediaQuery.removeEventListener("change", this.onMotionChange);
-      this.motionMediaQuery = null;
-    }
-
-    this.controls?.dispose();
-    this.controls = null;
+    this.unmountRenderer();
 
     this.stockGeometry?.dispose();
     this.stockGeometry = null;
@@ -784,20 +815,5 @@ export class SceneController {
     this.crashMarkerGeos = [];
     this.crashMarkerMats = [];
     this.crashMarkers = [];
-
-    this.scene.environment = null;
-    this.envRenderTarget?.dispose();
-    this.envRenderTarget = null;
-
-    if (this.renderer) {
-      const canvas = this.renderer.domElement;
-      this.renderer.dispose();
-      if (canvas.parentElement) {
-        canvas.parentElement.removeChild(canvas);
-      }
-      this.renderer = null;
-    }
-
-    this.container = null;
   }
 }
