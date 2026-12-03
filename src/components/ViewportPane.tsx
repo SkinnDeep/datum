@@ -111,12 +111,13 @@ export function ViewportPane() {
   const activeTool = useMemo<ToolDef | null>(() => {
     const toolNum =
       activeSeg?.toolNumber ?? segments[0]?.toolNumber ?? undefined;
-    if (toolNum !== undefined && state.tools[toolNum]) {
-      return state.tools[toolNum];
+    if (toolNum !== undefined) {
+      const tool = state.parseResult?.commentTools?.[toolNum] ?? state.tools[toolNum];
+      if (tool) return tool;
     }
     const first = Object.values(state.tools).sort((a, b) => a.id - b.id)[0];
     return first ?? null;
-  }, [activeSeg, segments, state.tools]);
+  }, [activeSeg, segments, state.tools, state.parseResult?.commentTools]);
 
   const activePos = useMemo<Vec3>(() => {
     if (activeSeg) return activeSeg.end;
@@ -229,12 +230,13 @@ export function ViewportPane() {
   const units = state.stock.displayUnits;
   const workOffsetKey = (activeSeg?.workOffset ?? "G54") as WorkOffsetKey;
   const activeOffset = state.workOffsets[workOffsetKey] ?? { x: 0, y: 0, z: 0 };
+  const coordinateShift = activeSeg?.coordinateShift;
   const workPos: Vec3 = activeSeg?.isMachineCoord
     ? activePos
     : {
-        x: activePos.x - activeOffset.x,
-        y: activePos.y - activeOffset.y,
-        z: activePos.z - activeOffset.z,
+        x: activePos.x - activeOffset.x - (coordinateShift?.x ?? 0),
+        y: activePos.y - activeOffset.y - (coordinateShift?.y ?? 0),
+        z: activePos.z - activeOffset.z - (coordinateShift?.z ?? 0),
       };
 
   const spindleCode =

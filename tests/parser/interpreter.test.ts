@@ -109,6 +109,51 @@ function makeOpts(overrides: Partial<ParseOptions> = {}): ParseOptions {
 }
 
 describe("dialects", () => {
+  it("applies GRBL G92 as a coordinate shift without emitting motion", () => {
+    const result = parseProgram(
+      "G21 G90\nG0 X10 Y8\nG92 X0\nG0 X2 Y3\nG91 G0 X1\nG92.1\nG90 G0 X2\nM30",
+      makeOpts({ dialect: "grbl" })
+    );
+    expect(result.segments.map(({ lineNumber, end }) => [lineNumber, end.x, end.y]))
+      .toEqual([[2, 10, 8], [4, 12, 3], [5, 13, 3], [7, 2, 3]]);
+    expect(result.segments[1].coordinateShift).toEqual({ x: 10, y: 0, z: 0 });
+  });
+
+  it("includes GRBL G4 dwell as stationary playback time", () => {
+    const result = parseProgram(
+      "G21 G90\nG0 X10\nG4 P5\nG0 X2\nM30",
+      makeOpts({ dialect: "grbl" })
+    );
+    const dwell = result.segments[1];
+    expect(dwell).toMatchObject({ type: "dwell", durationSec: 5, lineNumber: 3 });
+    expect(dwell.start).toEqual(dwell.end);
+    expect(result.totalDurationSec).toBeCloseTo(5.072);
+  });
+
+  it("distinguishes decimal seconds from integer milliseconds for Haas G4", () => {
+    const result = parseProgram("G21 G90\nG0 X10\nG4 P10\nG4 P10.\nG0 X2\nM30",
+      makeOpts({ dialect: "haas" }));
+    const dwells = result.segments.filter((segment) => segment.type === "dwell");
+    expect(dwells.map((segment) => segment.durationSec)).toEqual([0.01, 10]);
+    expect(dwells.every((segment) => segment.start.x === 10 && segment.end.x === 10)).toBe(true);
+  });
+
+  it.each([
+    ["mill", "G87 X10 Y10 Z-4 R1 F80"],
+    ["mill", "G88 X10 Y10 Z-4 R1 F80"],
+    ["lathe", "G156 X10 Z-8 F0.2"],
+    ["lathe", "G241 X10 Z-8 F1"],
+  ] as const)("stops at an unmodeled Haas %s cycle %s", (machine, block) => {
+    const result = parseProgram(
+      `G21\nG0 X10\n${block}\nG0 X20\nM30`,
+      makeOpts({ dialect: "haas", machine })
+    );
+    expect(result.segments.map((segment) => segment.lineNumber)).toEqual([2]);
+    expect(result.diagnostics).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: "VERIFICATION_INCOMPLETE", lineNumber: 3 }),
+    ]));
+  });
+
   it("exposes all 6 dialects cleanly", () => {
     const ids: DialectId[] = [
       "fanuc",
@@ -636,12 +681,30 @@ describe("parseProgram — lathe kinematics, arcs, subprograms, and pass 1 check
     expect(excessiveLoop.segments.length).toBeLessThanOrEqual(2002);
   });
 
-  it("emits Pass 1 checks: macro skipped, missing feed/spindle, coolant left on, missing prog end, and undefined tool", () => {
+  it("stops before an ignored macro can affect motion", () => {
+    const result = parseProgram("G21 G90\nG0 Z20\n#100 = 5\nG1 X#100 F120\nG0 X90\nM30",
+      makeOpts({ dialect: "fanuc" }));
+    expect(result.segments.map((segment) => segment.lineNumber)).toEqual([2]);
+    expect(result.diagnostics).toContainEqual(expect.objectContaining({
+      code: "VERIFICATION_INCOMPLETE", lineNumber: 3,
+    }));
+  });
+
+  it.each(["G10 L2 P1 X10", "G68 X0 Y0 R30", "G31 Z-10 F50", "G92 X10"])(
+    "stops a Haas mill program before an unmodeled coordinate change or probe block %s", (block) => {
+      const result = parseProgram(`G21 G90\nG0 Z20\n${block}\nG0 X99\nM30`, makeOpts({ dialect: "haas" }));
+      expect(result.segments.map((segment) => segment.lineNumber)).toEqual([2]);
+      expect(result.diagnostics).toContainEqual(expect.objectContaining({
+        code: "VERIFICATION_INCOMPLETE", lineNumber: 3,
+      }));
+    }
+  );
+
+  it("emits Pass 1 checks for missing feed/spindle, coolant left on, missing prog end, and undefined tool", () => {
     const src = [
       "G90 G21 G17 G54",
       "T9 M6",
       "G43 H9",
-      "#100 = 5",
       "G0 X0 Y0 Z5",
       "M8",
       "G1 Z-2",
@@ -653,11 +716,6 @@ describe("parseProgram — lathe kinematics, arcs, subprograms, and pass 1 check
     expect(
       res.diagnostics.some(
         (d) => d.code === "TOOL_NOT_DEFINED" && d.severity === "warning"
-      )
-    ).toBe(true);
-    expect(
-      res.diagnostics.some(
-        (d) => d.code === "SYNTAX_MACRO_SKIPPED" && d.severity === "info"
       )
     ).toBe(true);
     expect(

@@ -46,6 +46,8 @@ export function TopBar() {
     (d) => d.severity === "warning"
   ).length;
   const isGrbl = state.dialect === "grbl";
+  const incomplete = state.diagnostics.some((d) =>
+    d.code === "VERIFICATION_INCOMPLETE" || d.code === "STOCK_VERIFICATION_INCOMPLETE");
 
   const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -237,6 +239,11 @@ export function TopBar() {
               <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin motion-reduce:animate-none" />
               <span className="hidden md:inline">Simulating</span>
             </>
+          ) : incomplete ? (
+            <>
+              <AlertOctagon className="h-3.5 w-3.5 shrink-0" />
+              <span>Incomplete</span>
+            </>
           ) : errorCount > 0 || warningCount > 0 ? (
             <>
               {errorCount > 0 ? (
@@ -255,7 +262,7 @@ export function TopBar() {
           ) : (
             <>
               <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-              <span className="hidden md:inline">Verified</span>
+              <span className="hidden md:inline">No issues found</span>
             </>
           )}
         </button>

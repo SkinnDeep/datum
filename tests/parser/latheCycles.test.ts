@@ -103,12 +103,110 @@ function makeLatheTools(): Record<number, ToolDef> {
   };
 }
 
+describe("Haas G73 irregular-path roughing", () => {
+  it("translates the profile across passes and returns to the next shifted start", () => {
+    const result = parseProgram(
+      "G21 G18 G99\nT0101\nG97 S1000 M3\nG00 X64 Z8\nG73 P10 Q30 I3 K6 U2 W1 D3 F0.12\nN10 G00 X48 Z2\nN20 G01 Z-8 F0.3 S200 T0202\nN30 X52 Z-12\nG70 P10 Q30\nM30",
+      makeOpts("haas")
+    );
+    const rough = result.segments.filter((segment) => segment.cycleTag === "G73");
+    expect(rough.filter((segment) => segment.type === "linear").map((segment) =>
+      [segment.end.x, segment.end.z, segment.feedMmPerMin, segment.spindleRpm, segment.toolNumber]
+    )).toEqual([
+      [28, -1, 120, 1000, 1], [30, -5, 120, 1000, 1],
+      [26.5, -4, 120, 1000, 1], [28.5, -8, 120, 1000, 1],
+      [25, -7, 120, 1000, 1], [27, -11, 120, 1000, 1],
+    ]);
+    expect(rough.filter((segment) => segment.type === "rapid").map((segment) =>
+      [segment.end.x, segment.end.z]
+    )).toEqual([[28, 9], [34.5, 12], [26.5, 6], [33, 9], [25, 3], [32, 8]]);
+    expect(result.segments.some((s) => s.cycleTag === "G70")).toBe(true);
+    expect(result.segments.some((s) => !s.cycleTag && s.lineNumber >= 6)).toBe(false);
+  });
+
+  it("uses the finish allowance for a one-pass G73 and translates an arc center with the path", () => {
+    const result = parseProgram(
+      "G21 G18 G98\nT0101\nG97 S1000 M3\nG00 X60 Z6\nG73 P10 Q20 I3 K6 U2 W1 D1 F120\nN10 G00 X40 Z0\nN20 G02 X44 Z-2 R2\nM30",
+      makeOpts("haas")
+    );
+    const arc = result.segments.find((s) => s.cycleTag === "G73" && s.type === "cw_arc");
+    expect(arc?.start).toMatchObject({ x: 21, z: 1 });
+    expect(arc?.end).toMatchObject({ x: 23, z: -1 });
+    expect(arc?.arcRadius).toBeCloseTo(2);
+    expect(Math.hypot(arc!.start.x - arc!.arcCenter!.x, arc!.start.z - arc!.arcCenter!.z)).toBeCloseTo(2);
+  });
+
+  it.each(["D2.5", "D2.0", "D0", "D2 G41"])("stops an unverified G73 block with %s before profile execution", (passes) => {
+    const result = parseProgram(
+      `G21 G18 G98\nT0101\nG97 S1000 M3\nG00 X60 Z6\nG73 P10 Q20 I3 K6 U2 W1 ${passes} F120\nN10 G00 X40 Z0\nN20 G01 Z-10\nG00 X90\nM30`,
+      makeOpts("haas")
+    );
+    expect(result.segments.map((segment) => segment.lineNumber)).toEqual([4]);
+    expect(result.diagnostics).toContainEqual(expect.objectContaining({
+      lineNumber: 5, code: "VERIFICATION_INCOMPLETE",
+    }));
+  });
+});
+
+describe("Haas main-spindle axial cycles", () => {
+  const setup = "G21 G18\nT0505\nG97 S600 M3\nG00 X0 Z10\n";
+
+  it("uses the R plane in both lathe feed modes and cancels at G80", () => {
+    const result = parseProgram(`${setup}G98 G81 R2 Z-8 F120\nG99 Z-12 F0.2\nG80\nG0 Z10\nM30`, makeOpts("haas"));
+    const cycle = result.segments.filter((s) => s.cycleTag === "G81");
+    expect(cycle.map((s) => [s.type, s.end.z])).toEqual([
+      ["rapid", 2], ["linear", -8], ["rapid", 2], ["linear", -12], ["rapid", 2],
+    ]);
+    expect(cycle.filter((s) => s.type === "linear").map((s) => s.feedMmPerMin)).toEqual([120, 120]);
+  });
+
+  it("models G83 decreasing pecks, clearance and bottom dwell", () => {
+    const result = parseProgram(`${setup}G99 G83 R2 Z-7 I4 J1 K2 P2 F0.2\nG80\nM30`,
+      makeOpts("haas", { haasCycleDeltaMm: 1, haasRetractAboveRMm: 2 }));
+    const cycle = result.segments.filter((s) => s.cycleTag === "G83");
+    expect(cycle.map((s) => [s.type, s.end.z])).toEqual([
+      ["rapid", 2], ["linear", -2], ["rapid", 4], ["rapid", -1],
+      ["linear", -5], ["rapid", 4], ["rapid", -4], ["linear", -7], ["dwell", -7], ["rapid", 2],
+    ]);
+    expect(cycle.at(-2)?.durationSec).toBe(2);
+  });
+
+  it.each([[84, "cw", "ccw"], [184, "ccw", "cw"]] as const)(
+    "starts G%s automatically and synchronizes both legs",
+    (code, inDirection, outDirection) => {
+      const result = parseProgram(`${setup.replace(" M3", "")}G99 G${code} R2 Z-8 F1.25\nG80\nM30`, makeOpts("haas"));
+      expect(result.segments.filter((s) => s.cycleTag === `G${code}` && s.type === "linear")
+        .map((s) => [s.end.z, s.spindleState, s.feedMmPerMin, s.threadPitchMm]))
+        .toEqual([[-8, inDirection, 750, 1.25], [2, outDirection, 750, 1.25]]);
+    }
+  );
+
+  it.each([[82, "rapid", true], [85, "linear", false], [86, "rapid", false], [89, "linear", true]] as const)(
+    "uses the Haas G%s retract and dwell behavior", (code, retract, dwell) => {
+      const result = parseProgram(`${setup}G98 G${code} Z-6 R2 F120${dwell ? " P1.5" : ""}\nG80\nM30`, makeOpts("haas"));
+      const cycle = result.segments.filter((s) => s.cycleTag === `G${code}`);
+      expect(cycle.at(-1)).toMatchObject({ type: retract, end: { z: 2 }, spindleState: code === 86 ? "off" : "cw" });
+      expect(cycle.find((s) => s.type === "dwell")?.durationSec).toBe(dwell ? 1.5 : undefined);
+    }
+  );
+
+  it.each(["G81 X6 R2 Z-8 F120", "G83 C90 R2 Z-8 Q2 F120", "G84 R2 Z-8 Q2 F120"])(
+    "marks out-of-model axial form %s incomplete", (unsupported) => {
+      const result = parseProgram(`${setup}${unsupported}\nG00 X70\nM30`, makeOpts("haas"));
+      expect(result.segments.map((s) => s.lineNumber)).toEqual([4]);
+      expect(result.diagnostics).toContainEqual(expect.objectContaining({ code: "VERIFICATION_INCOMPLETE", lineNumber: 5 }));
+    }
+  );
+});
+
 function makeOpts(
   dialect: DialectId = "fanuc",
   overrides: Partial<ParseOptions> = {}
 ): ParseOptions {
   return {
     machine: "lathe",
+    haasCycleDeltaMm: overrides.haasCycleDeltaMm,
+    haasRetractAboveRMm: overrides.haasRetractAboveRMm,
     dialect,
     stock: overrides.stock ?? makeLatheStock(),
     workOffsets: overrides.workOffsets ?? makeWorkOffsets(),

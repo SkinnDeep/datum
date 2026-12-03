@@ -31,10 +31,21 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Run regression tests
+        run: npm test
+
       - name: Build static bundle
         env:
           VITE_BASE_PATH: "/${{ github.event.repository.name }}/"
         run: npm run build
+
+      - name: Install Chromium for release smoke test
+        run: npx playwright-core install --with-deps chromium
+
+      - name: Smoke-test the Pages build
+        env:
+          VITE_BASE_PATH: "/${{ github.event.repository.name }}/"
+        run: npm run smoke
 
       - name: Copy SPA 404 fallback
         run: cp dist/index.html dist/404.html

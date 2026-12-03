@@ -113,11 +113,18 @@ export function runSimulation(
     tools: config.tools,
     cutterCompMode: config.cutterCompMode,
     latheTurret: config.workholding.latheTurret,
+    haasCycleDeltaMm: config.workholding.haasCycleDeltaMm,
+    haasRetractAboveRMm: config.workholding.haasRetractAboveRMm,
+    haasBoringShiftDirection: config.workholding.haasBoringShiftDirection,
+    haasCycleWithoutAxes: config.workholding.haasCycleWithoutAxes,
+    haasTapRetractMultiple: config.workholding.haasTapRetractMultiple,
   });
 
   const segments = parseResult.segments;
   const totalSegments = segments.length;
-  const interval = Math.max(1, Math.floor(totalSegments / 20));
+  const firstBackBore = segments.findIndex((segment) => segment.cycleTag === "G77");
+  const verifiedSegmentCount = firstBackBore < 0 ? totalSegments : firstBackBore;
+  const interval = Math.max(1, Math.floor(verifiedSegmentCount / 20));
   const checkpoints = new CheckpointStore(interval);
 
   const millKernel =
@@ -143,22 +150,33 @@ export function runSimulation(
 
   const segmentTools: ToolDef[] = new Array(totalSegments);
   const pass2Diagnostics: Diagnostic[] = [];
+  if (firstBackBore >= 0) {
+    pass2Diagnostics.push({
+      id: "stock_verification_incomplete_g77",
+      severity: "warning", category: "syntax", code: "STOCK_VERIFICATION_INCOMPLETE",
+      lineNumber: segments[firstBackBore].lineNumber, segmentIndex: firstBackBore,
+      message: "G77 requires oriented back-boring and undercut geometry. Stock and collision verification end before this cycle. Toolpath playback continues.",
+    });
+  }
   const dryCutAllowed = config.workholding.dryCutAllowed;
 
   for (let i = 0; i < totalSegments; i++) {
     const seg = segments[i];
     const tool =
-      config.tools[seg.toolNumber] ?? fallbackTool(seg.toolNumber, config.machine);
+      parseResult.commentTools?.[seg.toolNumber] ??
+      config.tools[seg.toolNumber] ??
+      fallbackTool(seg.toolNumber, config.machine);
     segmentTools[i] = tool;
+    if (i >= verifiedSegmentCount) continue;
 
-    const stepDiags = millKernel
+    const stepDiags = seg.type === "dwell" ? [] : millKernel
       ? millKernel.stepSegment(seg, tool, dryCutAllowed)
       : latheKernel!.stepSegment(seg, tool, dryCutAllowed);
     if (stepDiags.length > 0) {
       pass2Diagnostics.push(...stepDiags);
     }
 
-    if ((i + 1) % interval === 0 || i === totalSegments - 1) {
+    if ((i + 1) % interval === 0 || i === verifiedSegmentCount - 1) {
       checkpoints.save(i, captureSnapshot());
     }
   }
@@ -173,9 +191,9 @@ export function runSimulation(
     opts?: MeshFrameOptions
   ): StockMeshBuffers => {
     const clampedTarget =
-      totalSegments === 0 || !Number.isFinite(targetIndex) || targetIndex < 0
+      verifiedSegmentCount === 0 || !Number.isFinite(targetIndex) || targetIndex < 0
         ? -1
-        : Math.min(totalSegments - 1, Math.floor(targetIndex));
+        : Math.min(verifiedSegmentCount - 1, Math.floor(targetIndex));
 
     const cp = checkpoints.findNearestBefore(clampedTarget);
     let replayStart = 0;
@@ -191,6 +209,7 @@ export function runSimulation(
 
     for (let i = replayStart; i <= clampedTarget; i++) {
       const seg = segments[i];
+      if (seg.type === "dwell") continue;
       const tool = segmentTools[i];
       if (millKernel) {
         millKernel.stepSegment(seg, tool, dryCutAllowed);

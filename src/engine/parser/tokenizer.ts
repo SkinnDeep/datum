@@ -23,6 +23,7 @@ export interface TokenizedBlock {
   programNumber: number | null;
   isPercent: boolean;
   comments: string[];
+  commentSpans: { from: number; to: number }[];
   words: GCodeWord[];
   toolName?: string;
   diamMode?: "on" | "off";
@@ -68,9 +69,19 @@ const MACRO_KEYWORD_RE =
 function stripCommentsAndCaptureCycles(line: string): {
   code: string;
   comments: string[];
+  commentSpans: TokenizedBlock["commentSpans"];
   siemensCycle?: SiemensCycleCall;
 } {
   const comments: string[] = [];
+  const commentSpans: TokenizedBlock["commentSpans"] = [];
+  const captureComment = (from: number, to: number) => {
+    const value = line.slice(from, to);
+    const text = value.trim();
+    if (!text) return;
+    const start = from + value.indexOf(text);
+    comments.push(text);
+    commentSpans.push({ from: start, to: start + text.length });
+  };
   let code = "";
   let siemensCycle: SiemensCycleCall | undefined;
   let i = 0;
@@ -92,8 +103,7 @@ function stripCommentsAndCaptureCycles(line: string): {
 
     // Semicolon comment to end of line
     if (ch === ";") {
-      const text = line.slice(i + 1).trim();
-      if (text.length > 0) comments.push(text);
+      captureComment(i + 1, line.length);
       break;
     }
 
@@ -131,12 +141,10 @@ function stripCommentsAndCaptureCycles(line: string): {
     if (ch === "(") {
       const closeIdx = line.indexOf(")", i + 1);
       if (closeIdx === -1) {
-        const text = line.slice(i + 1).trim();
-        if (text.length > 0) comments.push(text);
+        captureComment(i + 1, line.length);
         break;
       }
-      const text = line.slice(i + 1, closeIdx).trim();
-      if (text.length > 0) comments.push(text);
+      captureComment(i + 1, closeIdx);
       code += " ";
       i = closeIdx + 1;
       continue;
@@ -146,7 +154,7 @@ function stripCommentsAndCaptureCycles(line: string): {
     i += 1;
   }
 
-  return { code, comments, siemensCycle };
+  return { code, comments, commentSpans, siemensCycle };
 }
 
 function stripQuotedStrings(text: string): string {
@@ -169,7 +177,7 @@ export function tokenizeLine(
   rawLine: string,
   lineNumber: number
 ): TokenizedBlock {
-  const { code, comments, siemensCycle } =
+  const { code, comments, commentSpans, siemensCycle } =
     stripCommentsAndCaptureCycles(rawLine);
 
   let working = code.trim();
@@ -180,6 +188,7 @@ export function tokenizeLine(
     programNumber: null,
     isPercent: false,
     comments,
+    commentSpans,
     words: [],
     ...(siemensCycle ? { siemensCycle } : {}),
     macroSkipped: false,

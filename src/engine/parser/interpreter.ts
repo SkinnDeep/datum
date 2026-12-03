@@ -1,4 +1,4 @@
-import { getDialect, type DialectConfig } from "../dialects";
+import { getDialect, HAAS_CYCLES, type DialectConfig } from "../dialects";
 import type {
   Diagnostic,
   DiagnosticCategory,
@@ -22,6 +22,7 @@ import {
   type SubprogramTable,
 } from "./subprograms";
 import { tokenizeProgram, type TokenizedBlock } from "./tokenizer";
+import { resolveToolComments } from "./toolComments";
 
 const RAPID_RATE_MM_PER_MIN = 15000;
 const UNCLAMPED_MAX_RPM = 6000;
@@ -42,6 +43,8 @@ const GRBL_UNSUPPORTED_G = new Set([
   7, 8, 12, 13, 41, 42, 43, 44, 70, 71, 72, 73, 74, 75, 76, 81, 82, 83, 84, 85,
   86, 87, 88, 89, 96, 150,
 ]);
+// These commands can alter the position of later blocks even when this block has no motion.
+const UNMODELED_COORDINATE_G = new Set([10, 31, 38.2, 38.3, 38.4, 38.5, 51, 52, 65, 68, 101, 154, 167, 234, 254, 268]);
 
 export interface CycleContext {
   blocks: TokenizedBlock[];
@@ -51,6 +54,7 @@ export interface CycleContext {
   modal: ModalState;
   opts: ParseOptions;
   currentPos: Vec3;
+  getSpindleRpmForMove?: (startX: number, endX: number) => number;
   emitSegment: (seg: Omit<MotionSegment, "index">) => void;
   addDiagnostic: (
     severity: DiagnosticSeverity,
@@ -78,6 +82,7 @@ interface InterpreterRuntime {
   machineHome: Vec3;
   currentPos: Vec3;
   resolvedTools: Record<number, ToolDef>;
+  coordinateShift?: Vec3;
   warnedMissingTools: Set<number>;
   segments: MotionSegment[];
   diagnostics: Diagnostic[];
@@ -173,7 +178,7 @@ function pushDiag(
 function pushMotionSegment(
   rt: InterpreterRuntime,
   lineNumber: number,
-  type: MotionType,
+  type: MotionSegment["type"],
   start: Vec3,
   end: Vec3,
   durationSec: number,
@@ -204,6 +209,7 @@ function pushMotionSegment(
     spindleState: rt.modal.spindleState,
     coolant: rt.modal.coolant,
     workOffset: rt.modal.workOffset,
+    coordinateShift: rt.coordinateShift,
     durationSec,
     ...(extra?.isMachineCoord ? { isMachineCoord: true } : {}),
   });
@@ -314,6 +320,7 @@ function checkDialectBlockSupport(
   for (const w of block.words) {
     if (w.letter === "G") {
       const code = Math.round(w.value * 10) / 10;
+      if (dialect.id === "haas" && HAAS_CYCLES[opts.machine].modeled.has(code)) continue;
       if (dialect.id === "grbl" && GRBL_UNSUPPORTED_G.has(code)) {
         pushDiag(
           rt,
@@ -680,6 +687,7 @@ function applyFeedSpindleCoolant(
   }
 
   for (const m of mCodes) {
+    if (m === 3 || m === 4 || m === 5) modal.spindleDirectionCommanded = true;
     if (m === 3) {
       modal.spindleState = "cw";
       if (modal.spindleRpm > 0) rt.reportedMissingSpindle = false;
@@ -719,6 +727,24 @@ function applyFeedSpindleCoolant(
   }
 }
 
+function getEffectiveWorkOffset(rt: InterpreterRuntime): Vec3 {
+  const offset = rt.opts.workOffsets[rt.modal.workOffset] ?? { x: 0, y: 0, z: 0 };
+  const shift = rt.coordinateShift;
+  return shift
+    ? { x: offset.x + shift.x, y: offset.y + shift.y, z: offset.z + shift.z }
+    : offset;
+}
+
+function applyGrblCoordinateShift(rt: InterpreterRuntime, block: TokenizedBlock, unitScale: number): void {
+  const offset = rt.opts.workOffsets[rt.modal.workOffset] ?? { x: 0, y: 0, z: 0 };
+  const shift = { ...(rt.coordinateShift ?? { x: 0, y: 0, z: 0 }) };
+  for (const axis of ["x", "y", "z"] as const) {
+    const value = getWord(block, axis.toUpperCase());
+    if (value !== undefined) shift[axis] = rt.currentPos[axis] - offset[axis] - value * unitScale;
+  }
+  rt.coordinateShift = shift;
+}
+
 function executeReferenceReturn(
   rt: InterpreterRuntime,
   block: TokenizedBlock,
@@ -738,7 +764,7 @@ function executeReferenceReturn(
     wWord !== undefined;
 
   const xScale = opts.machine === "lathe" && modal.latheDiameterMode ? 0.5 : 1;
-  const offsetVec = opts.workOffsets[modal.workOffset] ?? { x: 0, y: 0, z: 0 };
+  const offsetVec = getEffectiveWorkOffset(rt);
   const intermediate: Vec3 = { ...currentPos };
 
   if (xWord !== undefined) {
@@ -888,7 +914,7 @@ function executeStandardMotion(
 
   const isCut = modal.motion !== "rapid";
   const xScale = opts.machine === "lathe" && modal.latheDiameterMode ? 0.5 : 1;
-  const offsetVec = opts.workOffsets[modal.workOffset] ?? { x: 0, y: 0, z: 0 };
+  const offsetVec = getEffectiveWorkOffset(rt);
   const desiredZDelta = getDesiredZToolDelta(rt, isCut);
   const nextPos: Vec3 = { ...currentPos };
 
@@ -1134,11 +1160,29 @@ function computeResultBounds(
 
 export function parseProgram(
   source: string,
-  opts: ParseOptions,
+  baseOptions: ParseOptions,
   hooks?: InterpreterHooks
 ): ParseResult {
-  const dialect = getDialect(opts.dialect);
   const rawBlocks = tokenizeProgram(source);
+  const { tools, commentTools, drafts } = resolveToolComments(
+    rawBlocks, baseOptions.machine, baseOptions.dialect, baseOptions.tools
+  );
+  const opts: ParseOptions = { ...baseOptions, tools };
+  if (drafts.length) {
+    return {
+      segments: [],
+      diagnostics: drafts.map((draft, index) => ({
+        id: `tool_comment_${index}`, lineNumber: draft.lineNumber, code: "VERIFICATION_INCOMPLETE",
+        category: "offset", severity: "error", message: `T${draft.id} comment. ${draft.message}`,
+      })),
+      ...computeResultBounds([], opts),
+      detectedUnits: null,
+      lineCount: rawBlocks.length,
+      commentTools,
+      toolCommentDrafts: drafts,
+    };
+  }
+  const dialect = getDialect(opts.dialect);
   const subprogramTable = buildSubprogramTable(rawBlocks);
   const expandedResult = expandSubprogramCalls(rawBlocks, subprogramTable);
   const machineHome = getMachineHome(opts);
@@ -1211,13 +1255,13 @@ export function parseProgram(
     if (block.macroSkipped) {
       pushDiag(
         rt,
-        "info",
+        "error",
         "syntax",
-        "SYNTAX_MACRO_SKIPPED",
+        "VERIFICATION_INCOMPLETE",
         block.lineNumber,
-        `Skipped Custom Macro B line (${block.macroReason ?? "macro construct"}).`
+        `Verification stopped before an unmodeled macro block (${block.macroReason ?? "macro construct"}).`
       );
-      continue;
+      break;
     }
     if (block.isEmpty || block.isPercent) continue;
 
@@ -1229,12 +1273,34 @@ export function parseProgram(
       if (w.letter === "G") gCodes.push(Math.round(w.value * 10) / 10);
       else if (w.letter === "M") mCodes.push(Math.trunc(w.value));
     }
+    const coordinateCode = gCodes.find((code) => UNMODELED_COORDINATE_G.has(code) ||
+      (code === 92 && opts.machine === "mill" && dialect.id !== "grbl"));
+    if (coordinateCode !== undefined) {
+      pushDiag(rt, "error", "syntax", "VERIFICATION_INCOMPLETE", block.lineNumber,
+        `G${coordinateCode} can change machine state or coordinates. Verification stopped before this unmodeled block.`);
+      break;
+    }
+
+    if (dialect.id === "haas") {
+      const unmodeled = gCodes.find((code) => HAAS_CYCLES[opts.machine].unmodeled.has(code));
+      if (unmodeled !== undefined) {
+        pushDiag(rt, "error", "syntax", "VERIFICATION_INCOMPLETE", block.lineNumber,
+          `Haas ${opts.machine} G${unmodeled} is unmodeled. Verification stopped before this block.`);
+        break;
+      }
+    }
 
     applyModalSetupCodes(rt, block, gCodes);
     applyToolAndOffsetCodes(rt, block, gCodes, mCodes);
 
     const unitScale = rt.modal.units === "in" ? MM_PER_INCH : 1;
     applyFeedSpindleCoolant(rt, block, gCodes, mCodes, unitScale);
+
+    if (dialect.id === "grbl" && (gCodes.includes(92) || gCodes.includes(92.1))) {
+      if (gCodes.includes(92.1)) rt.coordinateShift = undefined;
+      else applyGrblCoordinateShift(rt, block, unitScale);
+      continue;
+    }
 
     if (mCodes.includes(30) || mCodes.includes(2)) {
       rt.programEndLine = block.lineNumber;
@@ -1259,6 +1325,9 @@ export function parseProgram(
       modal: rt.modal,
       opts,
       currentPos: { ...rt.currentPos },
+      getSpindleRpmForMove: (startX, endX) => rt.modal.spindleSpeedMode === "css"
+        ? computeCssRpm(rt.cssSurfaceSpeed, rt.modal.units, startX, endX, rt.modal.spindleMaxRpm)
+        : rt.modal.spindleRpm,
       emitSegment: (seg) =>
         rt.segments.push({
           ...seg,
@@ -1272,6 +1341,7 @@ export function parseProgram(
     const millCycleHandler = hooks?.handleMillCycle ?? handleMillCycle;
     if (opts.machine === "mill" && millCycleHandler(cycleCtx)) {
       Object.assign(rt.currentPos, cycleCtx.currentPos);
+      if (rt.diagnostics.at(-1)?.code === "VERIFICATION_INCOMPLETE") break;
       continue;
     }
     const latheCycleHandler = hooks?.handleLatheCycle ?? handleLatheCycle;
@@ -1279,12 +1349,24 @@ export function parseProgram(
       const extraConsumed = latheCycleHandler(cycleCtx);
       if (extraConsumed !== null) {
         Object.assign(rt.currentPos, cycleCtx.currentPos);
+        if (rt.diagnostics.at(-1)?.code === "VERIFICATION_INCOMPLETE") break;
         i += Math.max(0, extraConsumed);
         continue;
       }
     }
 
     if (gCodes.includes(4)) {
+      if (dialect.id === "grbl" || dialect.id === "haas") {
+        const dwell = getWordEntry(block, "P");
+        if (!dwell || dwell.value < 0) {
+          pushDiag(rt, "error", "syntax", "SYNTAX_INVALID_DWELL", block.lineNumber,
+            `${dialect.shortName} G4 requires a nonnegative P value.`);
+        } else if (dwell.value > 0) {
+          const seconds = dialect.id === "haas" && !dwell.rawValue.includes(".")
+            ? dwell.value / 1000 : dwell.value;
+          pushMotionSegment(rt, block.lineNumber, "dwell", rt.currentPos, rt.currentPos, seconds);
+        }
+      }
       continue;
     }
 
@@ -1353,5 +1435,6 @@ export function parseProgram(
     bounds,
     detectedUnits: rt.detectedUnits,
     lineCount: rawBlocks.length,
+    ...(Object.keys(commentTools).length ? { commentTools } : {}),
   };
 }

@@ -89,6 +89,11 @@ function makeOpts(overrides: Partial<ParseOptions> = {}): ParseOptions {
     tools: overrides.tools ?? makeTools(),
     cutterCompMode: overrides.cutterCompMode ?? "control",
     latheTurret: "rear",
+    haasCycleDeltaMm: overrides.haasCycleDeltaMm,
+    haasRetractAboveRMm: overrides.haasRetractAboveRMm,
+    haasTapRetractMultiple: overrides.haasTapRetractMultiple,
+    haasCycleWithoutAxes: overrides.haasCycleWithoutAxes,
+    haasBoringShiftDirection: overrides.haasBoringShiftDirection,
   };
 }
 
@@ -354,6 +359,206 @@ describe("millCycles — Drilling, Spot, Peck, Chip-Break, Boring (G81–G85, G7
     expect(finalRetract.end.z).toBeCloseTo(2, 4);
   });
 
+  it.each([
+    ["Q3", [-2, -5, -8, -9], [-1, -4, -7]],
+    ["I4 J1 K2", [-3, -6, -8, -9], [-2, -5, -7]],
+    ["Q2 K4", [-1, -3, -5, -7, -9], [0, 1, -2, -4, 1, -6]],
+  ] as const)("models Haas G73 %s with Setting 22", (words, depths, retracts) => {
+    const result = parseProgram(
+      `G90 G21 G17\nT2 M6 G43 H2\nS500 M3\nG0 Z10\nG73 G99 Z-9 R1 F100 ${words}\nG80\nM30`,
+      makeOpts({ dialect: "haas", haasCycleDeltaMm: 1 })
+    );
+    const moves = result.segments.filter((segment) => segment.cycleTag === "G73");
+    expect(moves.filter((segment) => segment.type === "linear").map((segment) => segment.end.z))
+      .toEqual(depths);
+    expect(moves.slice(1, -1).filter((segment) => segment.type === "rapid").map((segment) => segment.end.z))
+      .toEqual(retracts);
+  });
+
+  it("models Haas G83 variable peck depths and both clearance settings", () => {
+    const result = parseProgram(
+      "G90 G21 G17\nT2 M6 G43 H2\nS500 M3\nG0 Z10\nG83 G99 Z-8 R1 F60 I4 J1 K2 P12\nG80\nM30",
+      makeOpts({ dialect: "haas", haasCycleDeltaMm: 1, haasRetractAboveRMm: 2 })
+    );
+    const moves = result.segments.filter((segment) => segment.cycleTag === "G83");
+    expect(moves.map((segment) => [segment.type, segment.end.z])).toEqual([
+      ["rapid", 1], ["linear", -3], ["rapid", 3], ["rapid", -2],
+      ["linear", -6], ["rapid", 3], ["rapid", -5], ["linear", -8], ["rapid", 1],
+    ]);
+    expect(moves.at(-2)?.durationSec).toBeCloseTo(15);
+  });
+
+  it("feeds upward in Haas G77 and returns to the initial plane despite G99", () => {
+    const result = parseProgram(
+      "G21 G90 G17\nT2 M6 G43 H2\nS600 M4\nG0 Z20\nG77 G99 X4 Y5 R-32 Z-24 Q0.5 F120\nX8\nG80\nM30",
+      makeOpts({ dialect: "haas", haasBoringShiftDirection: "Y-" })
+    );
+    const cycle = result.segments.filter((s) => s.lineNumber === 5 && s.cycleTag === "G77");
+    expect(cycle.map((s) => [s.type, s.end.x, s.end.y, s.end.z, s.spindleState])).toEqual([
+      ["rapid", 4, 5, 20, "ccw"], ["rapid", 4, 5, -32, "off"],
+      ["rapid", 4, 4.5, -32, "off"], ["linear", 4, 4.5, -24, "ccw"],
+      ["rapid", 4, 5, -24, "off"], ["rapid", 4, 5, 20, "off"],
+    ]);
+    expect(result.segments.find((s) => s.lineNumber === 6 && s.type === "linear")?.end.y).toBe(4.5);
+  });
+
+  it("stops Haas G77 before rapid entry when R is within the configured stock", () => {
+    const result = parseProgram(
+      "G21 G90 G17\nT2 M6 G43 H2\nS600 M3\nG0 Z20\nG77 X4 Y5 R-22 Z-18 I1 F120\nG0 X90\nM30",
+      makeOpts({ dialect: "haas" })
+    );
+    expect(result.segments.map((s) => s.lineNumber)).toEqual([4]);
+    expect(result.diagnostics).toContainEqual(expect.objectContaining({
+      lineNumber: 5, code: "VERIFICATION_INCOMPLETE",
+    }));
+  });
+
+  it("shifts Haas G76 at depth with the spindle stopped and recenters after retract", () => {
+    const result = parseProgram(
+      "G21 G90 G17\nT2 M6 G43 H2\nS600 M4\nG0 Z20\nG76 G99 X4 Y5 R2 Z-8 Q0.5 I9 P1.25 F120\nX8\nG80\nM30",
+      makeOpts({ dialect: "haas", haasBoringShiftDirection: "Y-" })
+    );
+    expect(result.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+    const cycle = result.segments.filter((s) => s.lineNumber === 5);
+    expect(cycle.map((s) => [s.type, s.end.x, s.end.y, s.end.z, s.spindleState])).toEqual([
+      ["rapid", 4, 5, 20, "ccw"], ["rapid", 4, 5, 2, "ccw"],
+      ["linear", 4, 5, -8, "ccw"], ["dwell", 4, 5, -8, "ccw"],
+      ["rapid", 4, 4.5, -8, "off"], ["rapid", 4, 4.5, 2, "off"],
+      ["rapid", 4, 5, 2, "off"],
+    ]);
+    expect(cycle[3].durationSec).toBe(1.25);
+    expect(result.segments.find((s) => s.lineNumber === 6 && s.type === "linear")?.spindleState)
+      .toBe("ccw");
+  });
+
+  it("uses signed incremental I/J in inch mode and preserves the G98 return", () => {
+    const result = parseProgram(
+      "G20 G90 G17\nT2 M6 G43 H2\nS600\nG0 Z1\nG76 G98 R0.1 Z-0.4 I-0.025 J0.05 F4\nG80\nM30",
+      makeOpts({ dialect: "haas" })
+    );
+    const cycle = result.segments.filter((s) => s.cycleTag === "G76");
+    expect(cycle.find((s) => s.type === "linear")?.spindleState).toBe("cw");
+    const shift = cycle.at(-3)!;
+    expect(shift.end.x).toBeCloseTo(-0.635);
+    expect(shift.end.y).toBeCloseTo(1.27);
+    expect(cycle.at(-1)?.end).toEqual({ x: 0, y: 0, z: 25.4 });
+  });
+
+  it.each([["Q0.5", undefined], ["Q0", "X+"]] as const)(
+    "stops a Haas G76 with unresolved shift %s",
+    (shift, haasBoringShiftDirection) => {
+    const result = parseProgram(
+      `G21 G90 G17\nG0 Z20\nG76 R2 Z-8 F120 ${shift}\nG0 X50\nM30`,
+      makeOpts({ dialect: "haas", haasBoringShiftDirection })
+    );
+    expect(result.segments.map((s) => s.lineNumber)).toEqual([2]);
+    expect(result.diagnostics.at(-1)).toMatchObject({ code: "VERIFICATION_INCOMPLETE", lineNumber: 3 });
+    }
+  );
+
+  it("returns in rapid with the spindle off for Haas G86 and honors explicit M5", () => {
+    const result = parseProgram(
+      "G21 G90 G17\nT2 M6 G43 H2\nS600 M3\nG0 Z20\nG86 G98 R2 Z-8 F120\nM5 X8\nG80\nM30",
+      makeOpts({ dialect: "haas" })
+    );
+    const moves = result.segments.filter((s) => s.cycleTag === "G86");
+    expect(moves.map((s) => [s.type, s.end.z, s.spindleState])).toEqual([
+      ["rapid", 2, "cw"], ["linear", -8, "cw"], ["rapid", 20, "off"],
+      ["rapid", 20, "off"], ["rapid", 2, "off"], ["linear", -8, "off"], ["rapid", 20, "off"],
+    ]);
+  });
+
+  it("does not carry a Haas G76 clearance shift into G86", () => {
+    const result = parseProgram(
+      "G21 G90 G17\nT2 M6 G43 H2\nS600 M3\nG0 Z20\nG76 G98 R2 Z-8 I1 F120\nG86 X8 R2 Z-8\nG80\nM30",
+      makeOpts({ dialect: "haas" })
+    );
+    const withdrawal = result.segments.filter((s) => s.cycleTag === "G86" && s.spindleState === "off");
+    expect(withdrawal.map((s) => [s.start.x, s.end.x, s.end.z])).toEqual([[8, 8, 20]]);
+  });
+
+  it("dwells at hole depth and feeds back to R for Haas G89", () => {
+    const result = parseProgram(
+      "G21 G90 G17\nT2 M6 G43 H2\nS600 M3\nG0 Z20\nG89 G98 R2 Z-8 P2.5 F120\nG80\nM30",
+      makeOpts({ dialect: "haas" })
+    );
+    const moves = result.segments.filter((s) => s.cycleTag === "G89");
+    expect(moves.map((s) => [s.type, s.start.z, s.end.z, s.spindleState])).toEqual([
+      ["rapid", 20, 2, "cw"], ["linear", 2, -8, "cw"], ["dwell", -8, -8, "cw"],
+      ["linear", -8, 2, "cw"], ["rapid", 2, 20, "cw"],
+    ]);
+    expect(moves[2].durationSec).toBe(2.5);
+  });
+
+  it("honors Haas Setting 28 on the initial cycle block without suppressing the bolt pattern", () => {
+    const source = "G90 G21 G17\nT2 M6 G43 H2\nS1000 M3\nG0 Z15\nG81 Z-5 R2 F120\nG70 I10 L4\nG80\nM30";
+    const drilled = (haasCycleWithoutAxes: boolean) =>
+      parseProgram(source, makeOpts({ dialect: "haas", haasCycleWithoutAxes })).segments
+        .filter((s) => s.type === "linear").map((s) => s.lineNumber);
+    expect(drilled(true)).toEqual([5, 6, 6, 6, 6]);
+    expect(drilled(false)).toEqual([6, 6, 6, 6]);
+  });
+
+  it("uses Haas Setting 130 for tapping until a J override is specified", () => {
+    const result = parseProgram(
+      "G90 G21 G17\nT2 M6 G43 H2\nG0 Z20\nG84 G99 Z-8 R2 S500 F500\nX10 J2\nG80\nM30",
+      makeOpts({ dialect: "haas", haasTapRetractMultiple: 3 })
+    );
+    expect(result.segments.filter((s) => s.cycleTag === "G84" && s.spindleState === "ccw")
+      .map((s) => s.feedMmPerMin)).toEqual([1500, 1000]);
+  });
+
+  it("drills a Haas G70 circle without a center hole and retains G98 for the next hole", () => {
+    const result = parseProgram(
+      "G90 G21 G17\nT2 M6 G43 H2\nS1000 M3\nG0 X10 Y20 Z15\nG98 G81 Z-5 R2 F120 L0\nG70 I10 J90 L4\nX25 Y20\nG80\nM30",
+      makeOpts({ dialect: "haas" })
+    );
+    const holes = result.segments.filter((s) => s.cycleTag === "G81" && s.type === "linear");
+    expect(holes.map((s) => [s.lineNumber, Math.round(s.end.x), Math.round(s.end.y), s.end.z]))
+      .toEqual([[6, 10, 30, -5], [6, 0, 20, -5], [6, 10, 10, -5], [6, 20, 20, -5], [7, 25, 20, -5]]);
+    const traverses = result.segments.filter((s) => s.lineNumber === 6 && s.start.x !== s.end.x);
+    expect(traverses.every((s) => s.start.z === 15 && s.end.z === 15)).toBe(true);
+  });
+
+  it("applies Haas G71 clockwise spacing and keeps the active tapping retract multiplier", () => {
+    const result = parseProgram(
+      "G90 G21 G17\nT2 M6 G43 H2\nS600\nG0 Z20\nG99 G84 Z-4 R2 F600 J2 L0\nG71 X10 Y20 I6 J90 K-90 L3\nG80\nM30",
+      makeOpts({ dialect: "haas" })
+    );
+    const legs = result.segments.filter((s) => s.lineNumber === 6 && s.type === "linear");
+    expect(legs.filter((s) => s.spindleState === "cw")
+      .map((s) => [Math.round(s.end.x), Math.round(s.end.y), s.end.z]))
+      .toEqual([[10, 26, -4], [16, 20, -4], [10, 14, -4]]);
+    expect(legs.filter((s) => s.spindleState === "ccw").map((s) => [s.end.z, s.feedMmPerMin]))
+      .toEqual([[2, 1200], [2, 1200], [2, 1200]]);
+  });
+
+  it("combines Haas G72 and G81 in one inch-mode block with an incremental origin", () => {
+    const result = parseProgram(
+      "G90 G20 G17\nT2 M6 G43 H2\nS1000 M3\nG0 X1 Y1 Z1\nG91 G99 G81 G72 X0.5 Z-0.25 R-0.9 I0.25 J180 L3 F4\nG80\nM30",
+      makeOpts({ dialect: "haas" })
+    );
+    const holes = result.segments.filter((s) => s.cycleTag === "G81" && s.type === "linear");
+    expect(holes).toHaveLength(3);
+    for (const [index, hole] of holes.entries()) {
+      expect(hole.end.x).toBeCloseTo(38.1 - index * 6.35);
+      expect(hole.end.y).toBeCloseTo(25.4);
+      expect(hole.end.z).toBeCloseTo(-3.81);
+    }
+  });
+
+  it.each(["G80\nG70 I5 L4", "G71 I5 J90 L4", "G72 I5 L1.5", "G70 I5 L1001"])(
+    "stops an invalid Haas pattern before emitting motion (%s)",
+    (pattern) => {
+      const result = parseProgram(
+        `G90 G21 G17\nT2 M6 G43 H2\nS1000 M3\nG0 Z20\nG81 Z-5 R2 F120 L0\n${pattern}\nG0 X90\nM30`,
+        makeOpts({ dialect: "haas" })
+      );
+      expect(result.segments.map((s) => s.lineNumber)).toEqual([4]);
+      expect(result.diagnostics.some((d) => d.code === "VERIFICATION_INCOMPLETE")).toBe(true);
+    }
+  );
+
   it("executes G85 boring cycle with feed-in and feed-out to R, then rapid to G98", () => {
     const src = [
       "G90 G21 G17 G54",
@@ -418,6 +623,21 @@ describe("millCycles — G84 Rigid Tapping & Safety Checks", () => {
     expect(finalRetract.type).toBe("rapid");
     expect(finalRetract.end.z).toBeCloseTo(25, 4);
   });
+
+  it.each([[84, "cw", "ccw"], [74, "ccw", "cw"]] as const)(
+    "models Haas G%s spindle start and faster synchronized withdrawal",
+    (code, enter, exit) => {
+      const result = parseProgram(
+        `G90 G21 G17 G54\nT2 M6 G43 H2\nG0 Z20\nG${code} G99 Z-8 R2 S500 F500 J2\nG80\nM30`,
+        makeOpts({ dialect: "haas" })
+      );
+      expect(result.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+      const legs = result.segments.filter((s) => s.lineNumber === 4 && s.type === "linear");
+      expect(legs.map((s) => [s.end.z, s.spindleState, s.spindleRpm, s.feedMmPerMin]))
+        .toEqual([[-8, enter, 500, 500], [2, exit, 1000, 1000]]);
+      expect(legs[1].durationSec).toBeCloseTo(0.6);
+    }
+  );
 
   it("emits error when G84 is called with spindle off and warnings/errors on bad feed", () => {
     const spindleOff = parseProgram(

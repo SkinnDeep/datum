@@ -1,4 +1,4 @@
-import { getDialect } from "../dialects";
+import { DEFAULT_HAAS_CYCLE_DELTA_MM, getDialect, HAAS_AXIAL_LATHE_CYCLES } from "../dialects";
 import type { ModalState, MotionType, Vec3 } from "../types";
 import { computeArcGeometry } from "./arcs";
 import type { CycleContext } from "./interpreter";
@@ -42,6 +42,16 @@ interface LatheModalBoxState {
 }
 
 const latheBoxStateMap = new WeakMap<ModalState, LatheModalBoxState>();
+
+interface HaasAxialCycle {
+  code: number;
+  rPlane: number;
+  depth: number;
+  dwell: number;
+  peck?: { first: number; reduction: number; minimum: number };
+}
+
+const haasAxialState = new WeakMap<ModalState, HaasAxialCycle>();
 
 function getWordEntry(
   block: TokenizedBlock,
@@ -156,24 +166,27 @@ function parseFanucMicronOrUnit(
 function emitLatheMove(
   ctx: CycleContext,
   lineNumber: number,
-  type: "rapid" | "linear",
+  type: "rapid" | "linear" | "dwell",
   toX: number,
   toZ: number,
   cycleTag: string,
   extra?: {
     feedMmPerMin?: number;
     threadPitchMm?: number;
+    spindleRpm?: number;
+    spindleState?: ModalState["spindleState"];
+    dwellSec?: number;
   }
 ): void {
   const from = { ...ctx.currentPos };
   const to: Vec3 = { x: toX, y: from.y, z: toZ };
   const dist = Math.hypot(to.x - from.x, to.y - from.y, to.z - from.z);
-  if (dist <= 1e-7) return;
+  if (dist <= 1e-7 && !extra?.dwellSec) return;
 
   const modal = ctx.modal;
   const feed = extra?.feedMmPerMin ?? getEffectiveFeedMmPerMin(modal);
   const rate = type === "rapid" ? RAPID_RATE_MM_PER_MIN : feed;
-  const durationSec = rate > 0 ? (dist / rate) * 60 : 0;
+  const durationSec = (rate > 0 ? (dist / rate) * 60 : 0) + (extra?.dwellSec ?? 0);
 
   ctx.emitSegment({
     lineNumber,
@@ -187,8 +200,8 @@ function emitLatheMove(
     cutterComp: "off",
     sourceCutterComp: "off",
     feedMmPerMin: type === "rapid" ? modal.feedRate : feed,
-    spindleRpm: modal.spindleRpm,
-    spindleState: modal.spindleState,
+    spindleRpm: extra?.spindleRpm ?? modal.spindleRpm,
+    spindleState: extra?.spindleState ?? modal.spindleState,
     coolant: modal.coolant,
     workOffset: modal.workOffset,
     durationSec,
@@ -211,7 +224,8 @@ function emitLatheArc(
   radius: number,
   arcLength: number,
   cycleTag: string,
-  feedMmPerMin: number
+  feedMmPerMin: number,
+  spindleRpm = ctx.modal.spindleRpm
 ): void {
   const from = { ...ctx.currentPos };
   const dest: Vec3 = { x: to.x, y: from.y, z: to.z };
@@ -232,7 +246,7 @@ function emitLatheArc(
     cutterComp: "off",
     sourceCutterComp: "off",
     feedMmPerMin,
-    spindleRpm: modal.spindleRpm,
+    spindleRpm,
     spindleState: modal.spindleState,
     coolant: modal.coolant,
     workOffset: modal.workOffset,
@@ -1198,6 +1212,94 @@ function executeG72Cycle(ctx: CycleContext, block: TokenizedBlock): number {
   return consumedExtra;
 }
 
+function executeHaasG73(ctx: CycleContext, block: TokenizedBlock): number {
+  const { modal } = ctx;
+  const start = { x: ctx.currentPos.x, z: ctx.currentPos.z };
+  const incomplete = (message: string) => {
+    ctx.addDiagnostic("error", "syntax", "VERIFICATION_INCOMPLETE", block.lineNumber, message);
+    return 0;
+  };
+  const countWord = getWordEntry(block, "D");
+  const count = countWord?.value;
+  const roughX = getWord(block, "I");
+  const roughZ = getWord(block, "K");
+  const p = getWord(block, "P");
+  const q = getWord(block, "Q");
+  if (modal.plane !== "G18" || count === undefined || !/^\+?\d+$/.test(countWord?.rawValue ?? "") ||
+    count < 1 || !Number.isSafeInteger(count) ||
+    roughX === undefined || roughZ === undefined ||
+    !Number.isSafeInteger(p) || !Number.isSafeInteger(q)) {
+    return incomplete("Haas G73 requires G18, integer P and Q block numbers, I and K, and a positive integer D without a decimal point.");
+  }
+  if (modal.feedRate <= 0 || (modal.feedMode === "per_rev" && modal.spindleRpm <= 0)) {
+    return incomplete("Haas G73 needs a positive cutting feed and spindle speed for feed per revolution.");
+  }
+  if (modal.cutterComp !== "off" ||
+    getGCodes(block).some((g) => MOTION_CANCEL_CODES.has(g) || NON_CYCLE_OVERRIDE_CODES.has(g) || g === 41 || g === 42)) {
+    return incomplete("Haas G73 with tool nose compensation or conflicting motion is outside the modeled cycle.");
+  }
+
+  const lookup = lookupProfileBlocks(ctx, block, "G73");
+  if (!lookup || lookup.pIdxInBlocks <= ctx.index ||
+    !blocksBetweenAreTrivial(ctx.blocks, ctx.index + 1, lookup.pIdxInBlocks)) {
+    return incomplete("Haas G73 needs an inline P–Q contour immediately after the cycle.");
+  }
+  const first = lookup.profileBlocks[0];
+  if (!getGCodes(first).some((g) => g === 0 || g === 1) ||
+    !first.words.some(({ letter }) => ["X", "Z", "U", "W"].includes(letter)) ||
+    lookup.profileBlocks.some((line) => line.macroSkipped ||
+      line.words.some(({ letter }) => ["A", "B", "C", "Y", "M"].includes(letter)) ||
+      getGCodes(line).some((g) => ![0, 1, 2, 3].includes(g)))) {
+    return incomplete("Haas G73 needs a G00 or G01 approach at P and an X/Z contour made of supported rapid, line, and arc blocks.");
+  }
+  if (lookup.profileBlocks.length * count > 100_000) {
+    return incomplete("Haas G73 exceeded the simulation's per-cycle motion limit.");
+  }
+  let profileError = false;
+  const profileContext: CycleContext = {
+    ...ctx,
+    addDiagnostic: (...args) => {
+      if (args[0] === "error") profileError = true;
+      ctx.addDiagnostic(...args);
+    },
+  };
+  const { steps } = parseProfileGeometry(profileContext, lookup.profileBlocks, start, modal.feedRate);
+  if (profileError || !steps.some((step) => step.type !== "rapid")) {
+    return incomplete("Haas G73 needs a valid P–Q cutting contour.");
+  }
+
+  const scale = getUnitScale(modal);
+  const finishX = (getWord(block, "U") ?? 0) * scale * 0.5;
+  const finishZ = (getWord(block, "W") ?? 0) * scale;
+  const feed = (targetX: number) => {
+    const spindleRpm = ctx.getSpindleRpmForMove?.(ctx.currentPos.x, targetX) ?? modal.spindleRpm;
+    const feedMmPerMin = modal.feedMode === "per_rev" ? modal.feedRate * spindleRpm : modal.feedRate;
+    return { spindleRpm, feedMmPerMin };
+  };
+  checkFeedAndSpindle(ctx, block.lineNumber, "G73", feed(start.x).feedMmPerMin);
+
+  for (let pass = 0; pass < count; pass += 1) {
+    const remaining = count === 1 ? 0 : (count - 1 - pass) / (count - 1);
+    const xShift = finishX + roughX * scale * remaining;
+    const zShift = finishZ + roughZ * scale * remaining;
+    if (pass > 0) emitLatheMove(ctx, block.lineNumber, "rapid", start.x + xShift, start.z + zShift, "G73");
+    for (const step of steps) {
+      const endpoint = { x: step.end.x + xShift, z: step.end.z + zShift };
+      const speed = feed(endpoint.x);
+      if (step.type === "cw_arc" || step.type === "ccw_arc") {
+        const center = step.arcCenter!;
+        emitLatheArc(ctx, step.lineNumber, step.type, endpoint,
+          { x: center.x + xShift, y: center.y, z: center.z + zShift },
+          step.arcRadius!, step.arcLength!, "G73", speed.feedMmPerMin, speed.spindleRpm);
+      } else {
+        emitLatheMove(ctx, step.lineNumber, step.type, endpoint.x, endpoint.z, "G73", speed);
+      }
+    }
+  }
+  emitLatheMove(ctx, block.lineNumber, "rapid", start.x, start.z, "G73");
+  return lookup.qIdxInBlocks - ctx.index;
+}
+
 function executeG70Finish(ctx: CycleContext, block: TokenizedBlock): number {
   const lookup = lookupProfileBlocks(ctx, block, "G70");
   if (!lookup) return 0;
@@ -1649,10 +1751,142 @@ function executeG76Cycle(ctx: CycleContext, block: TokenizedBlock): number {
  * Public Entry Point: handleLatheCycle
  * ========================================================================== */
 
+function executeHaasAxialCycle(ctx: CycleContext, block: TokenizedBlock, code: number): number {
+  const { modal, opts } = ctx;
+  const tag = `G${code}`;
+  const stop = (message: string) => {
+    ctx.addDiagnostic("error", "syntax", "VERIFICATION_INCOMPLETE", block.lineNumber, `Haas lathe ${tag}. ${message}`);
+    return 0;
+  };
+  const previous = haasAxialState.get(modal);
+  const continuing = previous?.code === code ? previous : undefined;
+  const scale = getUnitScale(modal);
+  const offset = getWorkOffset(ctx);
+  const x = getWord(block, "X");
+  const targetX = x === undefined ? ctx.currentPos.x : offset.x + x * scale * getXScale(modal);
+  const z = getWord(block, "Z");
+  const r = getWord(block, "R");
+  const rPlane = r === undefined ? continuing?.rPlane ?? ctx.currentPos.z : offset.z + r * scale;
+  const depth = z === undefined ? continuing?.depth : offset.z + z * scale;
+  const count = getWord(block, "L") ?? 1;
+  const tapping = code === 84 || code === 184;
+  const q = getWord(block, "Q");
+  const p = getWord(block, "P");
+  if (modal.plane !== "G18" || Math.abs(targetX) > 1e-6 ||
+    modal.spindleSpeedMode !== "rpm" || modal.cutterComp !== "off" ||
+    block.words.some(({ letter }) => ["A", "B", "C", "E", "U", "W", "Y"].includes(letter)) ||
+    (q !== undefined && code !== 83)) {
+    return stop("The model supports fixed-RPM main-spindle centerline cycles in G18. Live tooling, incremental axes and tapping pecks need a separate model.");
+  }
+  if (depth === undefined || depth >= rPlane || !Number.isInteger(count) || count < 0 || count > 1000 ||
+    (p !== undefined && p < 0)) return stop("Supply Z below R, a nonnegative dwell and an integer L from 0 to 1000.");
+  const feedMmPerMin = getEffectiveFeedMmPerMin(modal);
+  if (modal.spindleRpm <= 0 || feedMmPerMin <= 0) return stop("Supply a positive spindle speed and cutting feed.");
+
+  let peck = continuing?.peck;
+  if (code === 83) {
+    const i = getWord(block, "I");
+    const j = getWord(block, "J");
+    const k = getWord(block, "K");
+    if ([i, j, k, q].some((value) => value !== undefined) || !peck) {
+      if (q !== undefined && q > 0 && i === undefined && j === undefined && k === undefined) {
+        peck = { first: q * scale, reduction: 0, minimum: q * scale };
+      } else if (q === undefined && i !== undefined && j !== undefined && k !== undefined &&
+        i >= k && k > 0 && j > 0) {
+        peck = { first: i * scale, reduction: j * scale, minimum: k * scale };
+      } else {
+        return stop("Use positive Q or I/J/K for peck depth.");
+      }
+    }
+    if (Math.ceil((rPlane - depth) / peck.minimum) * count > 30_000) {
+      return stop("The peck count exceeds the per-cycle simulation limit.");
+    }
+  }
+  const dwell = p ?? continuing?.dwell ?? 0;
+  haasAxialState.set(modal, { code, rPlane, depth, dwell, peck });
+  modal.cannedCycle = tag;
+  const inbound = tapping ? (code === 184 ? "ccw" : "cw") : modal.spindleState;
+  const machining = { feedMmPerMin, spindleState: inbound };
+  const isDwellCycle = code === 82 || code === 83 || code === 89;
+  for (let repeat = 0; repeat < count; repeat += 1) {
+    if (ctx.currentPos.z < rPlane) emitLatheMove(ctx, block.lineNumber, "rapid", ctx.currentPos.x, rPlane, tag);
+    emitLatheMove(ctx, block.lineNumber, "rapid", targetX, ctx.currentPos.z, tag);
+    emitLatheMove(ctx, block.lineNumber, "rapid", targetX, rPlane, tag);
+    if (peck) {
+      let bottom = rPlane;
+      let increment = peck.first;
+      while (bottom > depth + 1e-7) {
+        bottom = Math.max(depth, bottom - increment);
+        emitLatheMove(ctx, block.lineNumber, "linear", targetX, bottom, tag, machining);
+        if (bottom > depth + 1e-7) {
+          const aboveR = opts.haasRetractAboveRMm ?? 0;
+          const delta = opts.haasCycleDeltaMm ?? DEFAULT_HAAS_CYCLE_DELTA_MM;
+          emitLatheMove(ctx, block.lineNumber, "rapid", targetX, rPlane + aboveR, tag);
+          emitLatheMove(ctx, block.lineNumber, "rapid", targetX, Math.min(rPlane, bottom + delta), tag);
+        }
+        increment = Math.max(peck.minimum, increment - peck.reduction);
+      }
+    } else {
+      emitLatheMove(ctx, block.lineNumber, "linear", targetX, depth, tag, {
+        ...machining, threadPitchMm: tapping ? feedMmPerMin / modal.spindleRpm : undefined,
+      });
+    }
+    if (isDwellCycle && dwell > 0) {
+      emitLatheMove(ctx, block.lineNumber, "dwell", targetX, depth, tag, { ...machining, dwellSec: dwell });
+    }
+    emitLatheMove(ctx, block.lineNumber, tapping || code === 85 || code === 89 ? "linear" : "rapid",
+      targetX, rPlane, tag, {
+        feedMmPerMin,
+        spindleState: tapping ? (inbound === "cw" ? "ccw" : "cw") : code === 86 ? "off" : inbound,
+        spindleRpm: code === 86 ? 0 : modal.spindleRpm,
+        threadPitchMm: tapping ? feedMmPerMin / modal.spindleRpm : undefined,
+      });
+  }
+  return 0;
+}
+
 export function handleLatheCycle(ctx: CycleContext): number | null {
   const block = ctx.blocks[ctx.index];
   const dialect = getDialect(ctx.opts.dialect);
   const gCodes = getGCodes(block);
+
+  if (dialect.id === "haas") {
+    if (block.words.some(({ letter, value }) => letter === "M" && (value === 133 || value === 134))) {
+      ctx.addDiagnostic("error", "syntax", "VERIFICATION_INCOMPLETE", block.lineNumber,
+        "Haas lathe live-tool spindle commands require a machine model with live tooling.");
+      return 0;
+    }
+    const explicitAxial = gCodes.find((g) => HAAS_AXIAL_LATHE_CYCLES.has(g));
+    const cancelled = gCodes.some((g) =>
+      MOTION_CANCEL_CODES.has(g) || NON_CYCLE_OVERRIDE_CODES.has(g) ||
+      SYSTEM_A_BOX_CODES.has(g) || PROFILE_CYCLE_CODES.has(g) || GROOVE_THREAD_CODES.has(g) || g === 73);
+    if (explicitAxial !== undefined && (cancelled || gCodes.filter((g) => HAAS_AXIAL_LATHE_CYCLES.has(g)).length > 1)) {
+      ctx.addDiagnostic("error", "syntax", "VERIFICATION_INCOMPLETE", block.lineNumber,
+        "Haas lathe axial canned cycle conflicts with another motion command in the block.");
+      return 0;
+    }
+    if (cancelled || block.words.some(({ letter }) => letter === "T")) haasAxialState.delete(ctx.modal);
+    if (explicitAxial !== undefined) {
+      latheBoxStateMap.delete(ctx.modal);
+      return executeHaasAxialCycle(ctx, block, explicitAxial);
+    }
+    const axial = haasAxialState.get(ctx.modal);
+    if (axial && gCodes.includes(4)) {
+      const p = getWord(block, "P");
+      if (p !== undefined && p >= 0) axial.dwell = p;
+      return null;
+    }
+    if (axial &&
+      block.words.some(({ letter }) => ["X", "Y", "Z", "C", "R", "Q", "W", "U", "L"].includes(letter))) {
+      return executeHaasAxialCycle(ctx, block, axial.code);
+    }
+  }
+
+  if (dialect.id === "haas" && gCodes.includes(73)) {
+    ctx.modal.cannedCycle = null;
+    latheBoxStateMap.delete(ctx.modal);
+    return executeHaasG73(ctx, block);
+  }
 
   if (gCodes.some((g) => NON_CYCLE_OVERRIDE_CODES.has(g))) {
     return null;

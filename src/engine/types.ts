@@ -1,3 +1,5 @@
+import type { ToolCommentDraft } from "./parser/toolComments";
+
 export type MachineType = "mill" | "lathe";
 
 export type DialectId =
@@ -61,7 +63,14 @@ export interface StockConfig {
   displayUnits: "mm" | "in";
 }
 
+export type HaasBoringShiftDirection = "X+" | "X-" | "Y+" | "Y-";
+
 export interface WorkholdingConfig {
+  haasCycleWithoutAxes?: boolean;
+  haasTapRetractMultiple?: number;
+  haasBoringShiftDirection?: HaasBoringShiftDirection;
+  haasCycleDeltaMm?: number;
+  haasRetractAboveRMm?: number;
   millViseEnabled: boolean;
   millViseJawHeight: number;
   millViseJawDepth: number;
@@ -106,6 +115,7 @@ export interface ModalState {
   rawFeedWord: number;
   spindleRpm: number;
   spindleState: "cw" | "ccw" | "off";
+  spindleDirectionCommanded?: boolean;
   coolant: "off" | "flood" | "mist" | "tsc";
   cannedCycle: string | null;
   retractMode: "initial" | "r_plane";
@@ -114,7 +124,7 @@ export interface ModalState {
 export interface MotionSegment {
   index: number;
   lineNumber: number;
-  type: MotionType;
+  type: MotionType | "dwell";
   start: Vec3;
   end: Vec3;
   arcCenter?: { x: number; y: number; z: number };
@@ -129,6 +139,7 @@ export interface MotionSegment {
   spindleState: "cw" | "ccw" | "off";
   coolant: "off" | "flood" | "mist" | "tsc";
   workOffset: string;
+  coordinateShift?: Vec3;
   durationSec: number;
   isMachineCoord?: boolean;
   threadPitchMm?: number;
@@ -152,6 +163,11 @@ export interface Diagnostic {
 }
 
 export interface ParseOptions {
+  haasCycleWithoutAxes?: boolean;
+  haasTapRetractMultiple?: number;
+  haasBoringShiftDirection?: HaasBoringShiftDirection;
+  haasCycleDeltaMm?: number;
+  haasRetractAboveRMm?: number;
   machine: MachineType;
   dialect: DialectId;
   stock: StockConfig;
@@ -168,6 +184,8 @@ export interface ParseResult {
   bounds: { min: Vec3; max: Vec3 };
   detectedUnits: "mm" | "in" | null;
   lineCount: number;
+  commentTools?: Record<number, ToolDef>;
+  toolCommentDrafts?: ToolCommentDraft[];
 }
 
 export interface StockMeshBuffers {

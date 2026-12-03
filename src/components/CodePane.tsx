@@ -38,6 +38,7 @@ import { Search } from "lucide-react";
 import { DIALECTS } from "../engine/dialects";
 import type { Diagnostic, DiagnosticSeverity } from "../engine/types";
 import { useSimulatorStore } from "../store/useSimulatorStore";
+import { ToolCommentPrompts } from "./ToolCommentPrompts";
 
 const gcodeLanguage = StreamLanguage.define({
   name: "gcode",
@@ -537,6 +538,7 @@ export function CodePane() {
         </button>
       </div>
 
+      <ToolCommentPrompts />
       <div ref={hostRef} className="min-h-0 flex-1 overflow-hidden" />
     </div>
   );

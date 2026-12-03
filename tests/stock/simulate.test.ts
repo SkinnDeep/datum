@@ -184,6 +184,23 @@ describe("CheckpointStore", () => {
 });
 
 describe("runSimulation & checkpoint scrubbing", () => {
+  it("keeps the G77 path available while freezing stock verification before the undercut", () => {
+    const config = makeMillConfig();
+    const source = "G21 G90 G17\nT1 M6 G43 H1\nS1000 M3 M8\nG0 Z15\nG1 Z-3 F100\nG0 Z15\nG77 X12 Z-24 R-32 I1 F100\nG80\nG0 X-10\nG1 Z-6 F100\nM9\nM30";
+    const simulation = runSimulation(source, config);
+    const firstBackBore = simulation.parseResult.segments.find((s) => s.cycleTag === "G77")!;
+    const last = simulation.parseResult.segments.at(-1)!;
+    expect(last.lineNumber).toBe(10);
+    expect(simulation.diagnostics).toContainEqual(expect.objectContaining({
+      code: "STOCK_VERIFICATION_INCOMPLETE", lineNumber: 7,
+    }));
+    const startAmount = simulation.getMeshAtSegment(firstBackBore.index - 1).removedVolumeRatio;
+    expect(startAmount).toBeGreaterThan(0);
+    expect(simulation.getMeshAtSegment(last.index).removedVolumeRatio).toBe(startAmount);
+    expect(simulation.getMeshAtSegment(-1).removedVolumeRatio).toBe(0);
+    expect(simulation.getMeshAtSegment(last.index).removedVolumeRatio).toBe(startAmount);
+  });
+
   it("scrubs mill programs forward & backward bit-identically to linear replay", () => {
     const gcode = `
 G90 G21 G17 G54
@@ -378,6 +395,81 @@ M30
 });
 
 describe("worker & SimulationWorkerClient", () => {
+  it("suspends verification for incomplete tool geometry and uses the completed comment in the worker", () => {
+    const config = makeMillConfig();
+    const incomplete = "(T7 6 mm flat end mill, stickout 22 mm)";
+    const complete = "(T7 6 mm flat end mill, stickout 22 mm, flute length 10 mm, holder 28 mm)";
+    const program = "G21 G90\nT7 M6 G43 H7\nS1000 M3 M8\nG0 Z10\nG1 Z-1 F100\nM9\nM30";
+    const missing = runSimulation(`${incomplete}\n${program}`, config);
+    expect(missing.parseResult.segments).toEqual([]);
+    expect(missing.diagnostics).toContainEqual(expect.objectContaining({
+      code: "VERIFICATION_INCOMPLETE", lineNumber: 1,
+    }));
+    expect(missing.parseResult.toolCommentDrafts?.[0].missing).toEqual(["fluteLength", "holderDiameter"]);
+
+    const resolved = runSimulation(`${complete}\n${program}`, config);
+    const cut = resolved.parseResult.segments.find((segment) => segment.type === "linear");
+    expect(cut?.end.z).toBe(-1);
+    expect(resolved.segmentTools[cut!.index]).toMatchObject({ id: 7, diameter: 6, holderDiameter: 28 });
+    expect(resolved.getMeshAtSegment(cut!.index).removedVolumeRatio).toBeGreaterThan(0);
+    expect(resolved.diagnostics.some((d) => d.code === "TOOL_NOT_DEFINED")).toBe(false);
+    expect(config.tools[7]).toBeUndefined();
+  });
+
+  it.each([[98, 15, false], [99, 2, true]] as const)(
+    "preserves the Haas G%s clearance between G72 holes in the worker",
+    (retract, traverseZ, collides) => {
+      const config = makeMillConfig();
+      config.workholding.millViseEnabled = true;
+      config.workholding.millViseJawHeight = 31;
+      const responses: WorkerResponse[] = [];
+      const handle = createWorkerMessageHandler((response) => responses.push(response));
+      handle({
+        type: "SIMULATE",
+        requestId: 1,
+        config,
+        source: `G21 G90 G17\nT2 M6 G43 H2\nS1000 M3 M8\nG0 Y-65 Z15\nG${retract} G81 Z-3 R2 F100 L0\nG72 I65 J90 L2\nG80\nM9\nM30`,
+      });
+      const response = responses[0];
+      if (response.type !== "SIMULATED") throw new Error("Worker simulation failed");
+      const traverse = response.parseResult.segments.find(
+        (segment) => segment.lineNumber === 6 && segment.start.y < -60 && Math.abs(segment.end.y) < 0.01
+      );
+      expect(traverse?.start.z).toBe(traverseZ);
+      expect(traverse?.end.z).toBe(traverseZ);
+      expect(response.diagnostics.some((d) =>
+        d.code === "CRASH_WORKHOLDING" && d.segmentIndex === traverse?.index
+      )).toBe(collides);
+    }
+  );
+
+  it.each([[98, 15, false], [99, 2, true]] as const)(
+    "reports the Haas G%s traverse and vise collision through the worker",
+    (retract, traverseZ, collides) => {
+      const config = makeMillConfig();
+      config.workholding.millViseEnabled = true;
+      config.workholding.millViseJawHeight = 31;
+      const responses: WorkerResponse[] = [];
+      const handle = createWorkerMessageHandler((response) => responses.push(response));
+      handle({
+        type: "SIMULATE",
+        requestId: 1,
+        config,
+        source: `G21 G90 G17\nT2 M6 G43 H2\nS1000 M3 M8\nG0 Y-65 Z15\nG${retract} G81 Z-3 R2 F100\nY0\nG80\nM9\nM30`,
+      });
+      const response = responses[0];
+      if (response.type !== "SIMULATED") throw new Error("Worker simulation failed");
+      const traverse = response.parseResult.segments.find(
+        (segment) => segment.lineNumber === 6 && segment.start.y !== segment.end.y
+      );
+      expect(traverse?.start.z).toBe(traverseZ);
+      expect(traverse?.end.z).toBe(traverseZ);
+      expect(response.diagnostics.some((d) =>
+        d.code === "CRASH_WORKHOLDING" && d.segmentIndex === traverse?.index
+      )).toBe(collides);
+    }
+  );
+
   it("transfers mesh ArrayBuffers zero-copy in worker handler", () => {
     const posted: { msg: WorkerResponse; transfer: Transferable[] }[] = [];
     const handle = createWorkerMessageHandler((msg, transfer) => {

@@ -140,6 +140,20 @@ function assertValidMeshBuffers(mesh: StockMeshBuffers): void {
   expect(outOfBoundsIdx).toBe(0);
 }
 
+describe("mill grid resolution", () => {
+  it.each([256, 384] as const)("holds a reference slot volume within 8%% at %i cells per axis", (resolution) => {
+    const kernel = new MillStockKernel(makeBlockStock(), makeWorkholding(), resolution);
+    const radius = 2.5;
+    const depth = 4;
+    const centerTravel = 40;
+    const tool = makeTool({ diameter: radius * 2 });
+    kernel.stepSegment(makeSeg({ x: -20, y: 0, z: -depth }, { x: 20, y: 0, z: -depth }), tool);
+    const expectedVolume = (2 * radius * centerTravel + Math.PI * radius ** 2) * depth;
+    const gridVolume = kernel.heights.reduce((total, height) => total - height, 0) * kernel.dx * kernel.dy;
+    expect(Math.abs(gridVolume - expectedVolume) / expectedVolume).toBeLessThan(0.08);
+  });
+});
+
 describe("toolBottomOffset", () => {
   it("computes flat, ball, bull, 118° drill, and 90° spot/chamfer profiles analytically", () => {
     const flat = makeTool({ type: "flat_endmill", diameter: 10 });

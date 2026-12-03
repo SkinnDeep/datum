@@ -567,6 +567,12 @@ export function applyCutterCompensation(
   let i = 0;
   while (i < segments.length) {
     const seg = segments[i];
+    if (seg.type === "dwell") {
+      const position = out.at(-1)?.end ?? seg.start;
+      out.push({ ...seg, start: { ...position }, end: { ...position } });
+      i += 1;
+      continue;
+    }
 
     // Direct-call toolchange check (when interpreter did not pre-collect toolchange events)
     if (
@@ -666,7 +672,8 @@ export function applyCutterCompensation(
       segments[i].plane === runPlane &&
       segments[i].toolNumber === runTool &&
       segments[i].dOffset === runD &&
-      segments[i].type !== "rapid"
+      segments[i].type !== "rapid" &&
+      segments[i].type !== "dwell"
     ) {
       i += 1;
     }

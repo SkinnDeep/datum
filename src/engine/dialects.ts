@@ -188,3 +188,20 @@ export const DIALECTS: Record<DialectId, DialectConfig> = {
 export function getDialect(id: DialectId): DialectConfig {
   return DIALECTS[id];
 }
+
+// Haas reuses the same G numbers across different machine types.
+export const DEFAULT_HAAS_CYCLE_DELTA_MM = 0.5;
+export const HAAS_BORING_CYCLES = new Set([76, 77, 86, 89]);
+export const HAAS_BOLT_PATTERNS = new Set([70, 71, 72]);
+export const HAAS_AXIAL_LATHE_CYCLES = new Set([81, 82, 83, 84, 85, 86, 89, 184]);
+
+export const HAAS_CYCLES = {
+  mill: {
+    modeled: new Set([12, 13, 73, 74, 81, 82, 83, 84, 85, 150, ...HAAS_BORING_CYCLES, ...HAAS_BOLT_PATTERNS]),
+    unmodeled: new Set([87, 88, 156, 174, 184]),
+  },
+  lathe: {
+    modeled: new Set([70, 71, 72, 73, 74, 75, 76, 90, 92, 94, ...HAAS_AXIAL_LATHE_CYCLES]),
+    unmodeled: new Set([14, 77, 87, 88, 95, 156, 186, 195, 196, 241, 242, 243, 245, 246, 249]),
+  },
+};

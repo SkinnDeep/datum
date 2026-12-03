@@ -466,8 +466,9 @@ function ToolBlueprintSvg({
 }
 
 export function ToolsPane() {
-  const { state, upsertTool, deleteTool, resetTools } = useSimulatorStore();
+  const { state, upsertTool, deleteTool, resetTools, setLeftTab, setMobileView } = useSimulatorStore();
   const units = state.stock.displayUnits;
+  const programTools = Object.values(state.parseResult?.commentTools ?? {});
 
   const toolList = useMemo(
     () => Object.values(state.tools).sort((a, b) => a.id - b.id),
@@ -548,6 +549,21 @@ export function ToolsPane() {
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-bg">
+      {programTools.length > 0 && (
+        <div className="max-h-24 shrink-0 overflow-y-auto border-b border-border bg-surface p-2.5">
+          <button type="button" className="text-xs font-medium text-accent"
+            onClick={() => { setLeftTab("code"); setMobileView("code"); }}>
+            Tools from program comments
+          </button>
+          <ul className="mt-1 text-xs text-ink">
+            {programTools.map((tool) => (
+              <li key={tool.id}>
+                {tool.name} · {fmtDim(tool.diameter, units)}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {/* Tool Selector Header */}
       <div className="shrink-0 border-b border-border bg-surface p-2.5">
         <div className="mb-2 flex items-center justify-between gap-2">

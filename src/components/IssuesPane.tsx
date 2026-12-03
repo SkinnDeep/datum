@@ -20,7 +20,7 @@ const FILTERS: { key: FilterKey; label: string }[] = [
 ];
 
 export function IssuesPane() {
-  const { state, selectDiagnostic } = useSimulatorStore();
+  const { state, selectDiagnostic, setLeftTab, setMobileView } = useSimulatorStore();
   const [filter, setFilter] = useState<FilterKey>("all");
 
   const counts = useMemo(() => {
@@ -54,6 +54,21 @@ export function IssuesPane() {
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-bg">
+      {state.parseResult?.toolCommentDrafts?.length ? (
+        <button type="button" className="border-b border-border px-2.5 py-2 text-left text-sm text-crash hover-surface"
+          onClick={() => { setLeftTab("code"); setMobileView("code"); }}>
+          Preview paused. Resolve tool comments in Code.
+        </button>
+      ) : state.diagnostics.some((diagnostic) => diagnostic.code === "VERIFICATION_INCOMPLETE") && (
+        <div role="status" className="border-b border-border px-2.5 py-2 text-sm text-crash">
+          Verification incomplete. Check the highlighted diagnostic for where the preview stops.
+        </div>
+      )}
+      {state.diagnostics.some((diagnostic) => diagnostic.code === "STOCK_VERIFICATION_INCOMPLETE") && (
+        <div role="status" className="border-b border-border px-2.5 py-2 text-sm text-warn">
+          Stock and collision verification stop before G77. The toolpath remains available.
+        </div>
+      )}
       {/* Filter Bar */}
       <div className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border bg-surface px-2.5 py-2">
         {FILTERS.map((f) => {

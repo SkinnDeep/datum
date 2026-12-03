@@ -1,4 +1,4 @@
-import { getDialect } from "../dialects";
+import { DEFAULT_HAAS_CYCLE_DELTA_MM, getDialect, HAAS_BOLT_PATTERNS, HAAS_BORING_CYCLES } from "../dialects";
 import type {
   DialectId,
   ModalState,
@@ -14,6 +14,8 @@ const RAPID_RATE_MM_PER_MIN = 15000;
 const MM_PER_INCH = 25.4;
 const CHIP_BREAK_RETRACT_MM = 0.75;
 const PECK_APPROACH_CLEARANCE_MM = 0.5;
+const MAX_PATTERN_HOLES = 1000;
+const MAX_PATTERN_SEGMENTS = 100_000;
 
 const DRILL_CYCLE_CODES = new Set([73, 81, 82, 83, 84, 85]);
 const POCKET_CYCLE_CODES = new Set([12, 13, 150]);
@@ -25,18 +27,30 @@ interface Pt2 {
   y: number;
 }
 
+interface BoltPattern {
+  code: number;
+  spacingMm: number;
+  angleRad: number;
+  stepRad: number;
+  holes: number;
+}
+
 interface Seg2 {
   a: Pt2;
   b: Pt2;
 }
 
 interface MillDrillState {
-  code: "G81" | "G82" | "G83" | "G73" | "G84" | "G85" | "CYCLE81" | "CYCLE83";
+  code: "G73" | "G74" | "G76" | "G77" | "G81" | "G82" | "G83" | "G84" | "G85" |
+    "G86" | "G89" | "CYCLE81" | "CYCLE83";
   initialZ: number;
   rPlane: number;
   zDepth: number;
   qPeck: number;
   pDwellSec: number;
+  tapRetractMultiple?: number;
+  haasPeck?: { reduction: number; minimum: number; chipClearDepth: number };
+  boreShift?: Pt2;
   siemensRetractZ?: number;
   siemensVari?: number;
   siemensDam?: number;
@@ -111,23 +125,24 @@ function parseDwellSeconds(
   if (!word) return 0;
   const val = Math.max(0, word.value);
   if (val <= 0) return 0;
-  if (dialectId === "linuxcnc" || word.rawValue.includes(".")) {
+  if (dialectId === "haas" || dialectId === "linuxcnc" || word.rawValue.includes(".")) {
     return val;
   }
-  // In Fanuc/Haas/Mazak/Siemens integer P values >= 10 are milliseconds (e.g. P500 = 0.5s)
+  // Preserve the existing integer-P behavior for the other dialects.
   return val >= 10 ? val / 1000 : val;
 }
 
 function emitLinearMove(
   ctx: CycleContext,
   lineNumber: number,
-  type: "rapid" | "linear",
+  type: "rapid" | "linear" | "dwell",
   to: Vec3,
   cycleTag: string,
   extra?: {
     dwellSec?: number;
     feedMmPerMin?: number;
     spindleState?: ModalState["spindleState"];
+    spindleRpm?: number;
     threadPitchMm?: number;
     cutterComp?: "off" | "left" | "right";
   }
@@ -154,7 +169,7 @@ function emitLinearMove(
     cutterComp: extra?.cutterComp ?? "off",
     sourceCutterComp: extra?.cutterComp ?? "off",
     feedMmPerMin: type === "rapid" ? modal.feedRate : feed,
-    spindleRpm: modal.spindleRpm,
+    spindleRpm: extra?.spindleRpm ?? modal.spindleRpm,
     spindleState: extra?.spindleState ?? modal.spindleState,
     coolant: modal.coolant,
     workOffset: modal.workOffset,
@@ -222,7 +237,7 @@ function drillSingleHole(
   state: MillDrillState,
   holeX: number,
   holeY: number
-): void {
+): false | void {
   const { modal } = ctx;
   const effectiveFeed = getEffectiveFeedMmPerMin(modal);
   const retractZ =
@@ -232,17 +247,26 @@ function drillSingleHole(
         ? state.initialZ
         : state.rPlane;
   const tag = state.code;
+  const haas = ctx.opts.dialect === "haas";
+  const boring = tag === "G76" || tag === "G77" || tag === "G86" || tag === "G89";
+  const boringSpindle = {
+    spindleState: modal.spindleDirectionCommanded ? modal.spindleState : "cw" as const,
+    spindleRpm: modal.spindleDirectionCommanded && modal.spindleState === "off" ? 0 : modal.spindleRpm,
+  };
+  const tapping = tag === "G84" || tag === "G74";
+  const tapDirection = haas ? (tag === "G74" ? "ccw" : "cw") : modal.spindleState;
 
   // Tapping diagnostics (G84)
   let tapPitchMm: number | undefined;
-  if (state.code === "G84") {
-    if (modal.spindleState === "off") {
+  if (tapping) {
+    if (haas ? modal.spindleRpm <= 0 : modal.spindleState === "off") {
       ctx.addDiagnostic(
         "error",
         "crash",
         "PROCESS_TAP_SPINDLE_OFF",
         lineNumber,
-        "G84 rigid tapping commanded while spindle is off (M03 CW expected).",
+        haas ? `${tag} requires a positive commanded spindle speed.`
+          : "G84 rigid tapping commanded while spindle is off (M03 CW expected).",
         { position: { x: holeX, y: holeY, z: state.rPlane } }
       );
     }
@@ -285,8 +309,22 @@ function drillSingleHole(
     lineNumber,
     "rapid",
     { x: holeX, y: holeY, z: ctx.currentPos.z },
-    tag
+    tag,
+    boring ? boringSpindle : undefined
   );
+
+  if (tag === "G77") {
+    const stopped = { spindleState: "off" as const, spindleRpm: 0 };
+    const shift = state.boreShift!;
+    const entry = { x: holeX, y: holeY, z: state.rPlane };
+    const engaged = { x: holeX + shift.x, y: holeY + shift.y, z: state.rPlane };
+    emitLinearMove(ctx, lineNumber, "rapid", entry, tag, stopped);
+    emitLinearMove(ctx, lineNumber, "rapid", engaged, tag, stopped);
+    emitLinearMove(ctx, lineNumber, "linear", { ...engaged, z: state.zDepth }, tag, boringSpindle);
+    emitLinearMove(ctx, lineNumber, "rapid", { ...entry, z: state.zDepth }, tag, stopped);
+    emitLinearMove(ctx, lineNumber, "rapid", { ...entry, z: state.initialZ }, tag, stopped);
+    return;
+  }
 
   // 2. Rapid Z to R-plane
   emitLinearMove(
@@ -294,7 +332,8 @@ function drillSingleHole(
     lineNumber,
     "rapid",
     { x: holeX, y: holeY, z: state.rPlane },
-    tag
+    tag,
+    boring ? boringSpindle : undefined
   );
 
   // 3. Cycle-specific Z operation
@@ -341,8 +380,14 @@ function drillSingleHole(
       (state.code === "CYCLE83" && state.siemensVari === 0);
     const totalDepth = state.rPlane - state.zDepth;
     let curPeck = state.qPeck;
-    const dam = state.siemensDam ?? 0;
-    const minPeck = Math.min(curPeck, Math.max(0.5, curPeck * 0.25));
+    const dam = state.haasPeck?.reduction ?? state.siemensDam ?? 0;
+    const minPeck = state.haasPeck?.minimum ?? Math.min(curPeck, Math.max(0.5, curPeck * 0.25));
+    const breakDistance = state.haasPeck
+      ? ctx.opts.haasCycleDeltaMm ?? DEFAULT_HAAS_CYCLE_DELTA_MM
+      : CHIP_BREAK_RETRACT_MM;
+    const chipClearZ = state.rPlane + (haas && tag === "G83" ? ctx.opts.haasRetractAboveRMm ?? 0 : 0);
+    let lastChipClearZ = state.rPlane;
+    let returnedToR = false;
 
     if (curPeck <= 1e-6 || totalDepth <= 1e-6) {
       emitLinearMove(
@@ -371,13 +416,13 @@ function drillSingleHole(
       const nextZ = Math.max(state.zDepth, currentBottom - curPeck);
       const isFinalPeck = nextZ <= state.zDepth + 1e-6;
 
-      if (peckIndex > 0 && !isChipBreak) {
+      if (peckIndex > 0 && (!isChipBreak || returnedToR)) {
         // Rapid back down from R-plane to standoff just above previous peck bottom
         const approachZ = Math.min(
           state.rPlane,
-          currentBottom + PECK_APPROACH_CLEARANCE_MM
+          currentBottom + (state.haasPeck ? breakDistance : PECK_APPROACH_CLEARANCE_MM)
         );
-        if (approachZ < state.rPlane - 1e-6) {
+        if (approachZ < ctx.currentPos.z - 1e-6) {
           emitLinearMove(
             ctx,
             lineNumber,
@@ -403,10 +448,12 @@ function drillSingleHole(
       peckIndex += 1;
 
       if (!isFinalPeck) {
-        if (isChipBreak) {
+        returnedToR = Boolean(state.haasPeck?.chipClearDepth &&
+          lastChipClearZ - currentBottom + 1e-7 >= state.haasPeck.chipClearDepth);
+        if (isChipBreak && !returnedToR) {
           const breakZ = Math.min(
             state.rPlane,
-            currentBottom + CHIP_BREAK_RETRACT_MM
+            currentBottom + breakDistance
           );
           emitLinearMove(
             ctx,
@@ -416,11 +463,12 @@ function drillSingleHole(
             tag
           );
         } else {
+          lastChipClearZ = currentBottom;
           emitLinearMove(
             ctx,
             lineNumber,
             "rapid",
-            { x: holeX, y: holeY, z: state.rPlane },
+            { x: holeX, y: holeY, z: chipClearZ },
             tag
           );
         }
@@ -429,6 +477,12 @@ function drillSingleHole(
       if (dam > 0) {
         curPeck = Math.max(minPeck, curPeck - dam);
       }
+    }
+
+    if (currentBottom > state.zDepth + 1e-6) {
+      ctx.addDiagnostic("error", "syntax", "VERIFICATION_INCOMPLETE", lineNumber,
+        `${tag} exceeded the simulation's peck limit. Verification stopped inside this block.`);
+      return false;
     }
 
     // Final retract to G98 initial Z / G99 R-plane / Siemens RTP
@@ -442,11 +496,12 @@ function drillSingleHole(
     return;
   }
 
-  if (state.code === "G84") {
+  if (tapping) {
+    const retractMultiple = state.tapRetractMultiple ?? 1;
     const reverseSpindle: ModalState["spindleState"] =
-      modal.spindleState === "cw"
+      tapDirection === "cw"
         ? "ccw"
-        : modal.spindleState === "ccw"
+        : tapDirection === "ccw"
           ? "cw"
           : "off";
 
@@ -458,7 +513,7 @@ function drillSingleHole(
       { x: holeX, y: holeY, z: state.zDepth },
       tag,
       {
-        spindleState: modal.spindleState,
+        spindleState: tapDirection,
         threadPitchMm: tapPitchMm,
       }
     );
@@ -472,6 +527,8 @@ function drillSingleHole(
       tag,
       {
         spindleState: reverseSpindle,
+        spindleRpm: modal.spindleRpm * retractMultiple,
+        feedMmPerMin: effectiveFeed * retractMultiple,
         threadPitchMm: tapPitchMm,
       }
     );
@@ -490,22 +547,48 @@ function drillSingleHole(
     return;
   }
 
-  if (state.code === "G85") {
+  if (tag === "G76" || tag === "G86") {
+    const bottom = { x: holeX, y: holeY, z: state.zDepth };
+    emitLinearMove(ctx, lineNumber, "linear", bottom, tag, boringSpindle);
+    if (tag === "G76" && state.pDwellSec > 0) {
+      emitLinearMove(ctx, lineNumber, "dwell", bottom, tag, {
+        ...boringSpindle, dwellSec: state.pDwellSec,
+      });
+    }
+    const stopped = { spindleState: "off" as const, spindleRpm: 0 };
+    const shift = tag === "G76" ? state.boreShift : undefined;
+    if (shift) {
+      const shifted = { x: holeX + shift.x, y: holeY + shift.y, z: state.zDepth };
+      emitLinearMove(ctx, lineNumber, "rapid", shifted, tag, stopped);
+      emitLinearMove(ctx, lineNumber, "rapid", { ...shifted, z: retractZ }, tag, stopped);
+    }
+    emitLinearMove(ctx, lineNumber, "rapid", { x: holeX, y: holeY, z: retractZ }, tag, stopped);
+    return;
+  }
+
+  if (tag === "G85" || tag === "G89") {
+    const spindle = tag === "G89" ? boringSpindle : undefined;
+    const bottom = { x: holeX, y: holeY, z: state.zDepth };
     // Feed down to Z
     emitLinearMove(
       ctx,
       lineNumber,
       "linear",
-      { x: holeX, y: holeY, z: state.zDepth },
-      tag
+      bottom,
+      tag,
+      spindle
     );
+    if (tag === "G89" && state.pDwellSec > 0) {
+      emitLinearMove(ctx, lineNumber, "dwell", bottom, tag, { ...spindle, dwellSec: state.pDwellSec });
+    }
     // Feed back out to R-plane
     emitLinearMove(
       ctx,
       lineNumber,
       "linear",
       { x: holeX, y: holeY, z: state.rPlane },
-      tag
+      tag,
+      spindle
     );
     // Rapid to G98 initial Z if different from R-plane
     if (Math.abs(retractZ - state.rPlane) > 1e-6) {
@@ -514,8 +597,70 @@ function drillSingleHole(
         lineNumber,
         "rapid",
         { x: holeX, y: holeY, z: retractZ },
-        tag
+        tag,
+        spindle
       );
+    }
+  }
+}
+
+function reportIncompletePattern(ctx: CycleContext, block: TokenizedBlock, message: string): void {
+  ctx.addDiagnostic("error", "syntax", "VERIFICATION_INCOMPLETE", block.lineNumber, message);
+}
+
+function readBoltPattern(ctx: CycleContext, block: TokenizedBlock, code: number): BoltPattern | undefined {
+  const spacing = getWord(block, "I");
+  const holes = getWord(block, "L");
+  const arcStep = getWord(block, "K");
+  const angle = getWord(block, "J") ?? 0;
+  if (spacing === undefined || spacing === 0 || (code === 71 && spacing < 0) ||
+    holes === undefined || !Number.isInteger(holes) || holes < 1 || holes > MAX_PATTERN_HOLES ||
+    (code === 71 && (arcStep === undefined || arcStep === 0)) ||
+    (code !== 71 && arcStep !== undefined)) {
+    reportIncompletePattern(ctx, block,
+      `Haas G${code} requires a valid I, an integer L from 1 to ${MAX_PATTERN_HOLES}, and a nonzero K only for G71.`);
+    return;
+  }
+  return {
+    code,
+    spacingMm: (code === 70 ? Math.abs(spacing) : spacing) * getUnitScale(ctx.modal),
+    angleRad: (angle % 360) * Math.PI / 180,
+    stepRad: code === 70 ? Math.sign(spacing) * 2 * Math.PI / holes : ((arcStep ?? 0) % 360) * Math.PI / 180,
+    holes,
+  };
+}
+
+function drillBoltPattern(
+  ctx: CycleContext,
+  block: TokenizedBlock,
+  pattern: BoltPattern,
+  state: MillDrillState,
+  origin: Pt2
+): void {
+  const { lineNumber } = block;
+  let emitted = 0;
+  const patternContext: CycleContext = {
+    ...ctx,
+    emitSegment(segment) {
+      emitted += 1;
+      ctx.emitSegment(segment);
+    },
+  };
+  if (state.code !== "G77" && ctx.currentPos.z < state.rPlane) {
+    emitLinearMove(patternContext, lineNumber, "rapid", { ...ctx.currentPos, z: state.rPlane }, state.code);
+  }
+  // Explicit XY words position the tool at the pattern origin before the first hole.
+  emitLinearMove(patternContext, lineNumber, "rapid", { ...origin, z: ctx.currentPos.z }, state.code);
+  for (let index = 0; index < pattern.holes; index += 1) {
+    if (emitted >= MAX_PATTERN_SEGMENTS) {
+      reportIncompletePattern(ctx, block, `Haas G${pattern.code} exceeded the simulation's per-pattern motion limit.`);
+      return;
+    }
+    const angle = pattern.angleRad + pattern.stepRad * index;
+    const distance = pattern.spacingMm * (pattern.code === 72 ? index : 1);
+    if (drillSingleHole(patternContext, lineNumber, state,
+      origin.x + distance * Math.cos(angle), origin.y + distance * Math.sin(angle)) === false) {
+      return;
     }
   }
 }
@@ -523,7 +668,8 @@ function drillSingleHole(
 function executeDrillBlock(
   ctx: CycleContext,
   block: TokenizedBlock,
-  newCycleG: number | null
+  newCycleG: number | null,
+  pattern?: BoltPattern
 ): void {
   const { modal, opts } = ctx;
   const unitScale = getUnitScale(modal);
@@ -561,15 +707,76 @@ function executeDrillBlock(
         : rPlane + zWord * unitScale;
   }
 
-  const qPeck =
+  let qPeck =
     qWord !== undefined
       ? Math.abs(qWord * unitScale)
       : (prevState?.qPeck ?? 0);
+  let haasPeck = newCycleG === null ? prevState?.haasPeck : undefined;
+
+  const haas = opts.dialect === "haas";
+  const tapping = cycleCode === "G74" || cycleCode === "G84";
+  const iWord = pattern ? undefined : getWord(block, "I");
+  const jWord = pattern ? undefined : getWord(block, "J");
+  const kWord = pattern ? undefined : getWord(block, "K");
+  const tapRetractMultiple = jWord ?? prevState?.tapRetractMultiple ??
+    Math.max(1, opts.haasTapRetractMultiple ?? 1);
+  if (haas && ((tapping && (qWord !== undefined || tapRetractMultiple <= 0)) ||
+    ((tapping || cycleCode === "G83") && getWord(block, "E") !== undefined))) {
+    ctx.addDiagnostic("error", "syntax", "VERIFICATION_INCOMPLETE", block.lineNumber,
+      `Haas ${cycleCode} uses an unmodeled cycle option or invalid retract multiple. Verification stopped before cycle motion.`);
+    return;
+  }
+  if (haas && (cycleCode === "G73" || cycleCode === "G83")) {
+    const [i, j, k] = [iWord, jWord, kWord];
+    const hasPeckWords = [i, j, k, qWord].some((value) => value !== undefined);
+    if (hasPeckWords || !haasPeck) {
+      if (qWord !== undefined && qWord > 0 && i === undefined && j === undefined &&
+        (k === undefined || (cycleCode === "G73" && k > 0))) {
+        haasPeck = { reduction: 0, minimum: qPeck, chipClearDepth: (k ?? 0) * unitScale };
+      } else if (qWord === undefined && i !== undefined && i > 0 &&
+        j !== undefined && j > 0 && k !== undefined && k > 0 && k <= i) {
+        qPeck = i * unitScale;
+        haasPeck = { reduction: j * unitScale, minimum: k * unitScale, chipClearDepth: 0 };
+      } else {
+        ctx.addDiagnostic("error", "syntax", "VERIFICATION_INCOMPLETE", block.lineNumber,
+          `Haas ${cycleCode} uses an invalid peck parameter combination. Verification stopped before cycle motion.`);
+        return;
+      }
+    }
+  }
 
   const pDwellSec =
     pEntry !== undefined
       ? parseDwellSeconds(pEntry, opts.dialect)
       : (prevState?.pDwellSec ?? 0);
+
+  let boreShift: Pt2 | undefined;
+  if (cycleCode === "G76" || cycleCode === "G77") {
+    boreShift = prevState?.code === cycleCode ? prevState.boreShift : undefined;
+    const [i, j] = [iWord, jWord];
+    if (qWord !== undefined) {
+      const direction = opts.haasBoringShiftDirection;
+      if (!direction || qWord <= 0) {
+        ctx.addDiagnostic("error", "syntax", "VERIFICATION_INCOMPLETE", block.lineNumber,
+          `Haas mill ${cycleCode} with Q requires a positive shift and an explicit Setting 27 direction in Setup.`);
+        return;
+      }
+      const shift = qWord * unitScale * (direction.endsWith("-") ? -1 : 1);
+      boreShift = direction.startsWith("X") ? { x: shift, y: 0 } : { x: 0, y: shift };
+    } else if (i !== undefined || j !== undefined) {
+      boreShift = { x: (i ?? 0) * unitScale, y: (j ?? 0) * unitScale };
+    }
+  }
+  if (cycleCode === "G77") {
+    const stockBottom = -opts.stock.height;
+    if (rPlane >= stockBottom || zDepth <= rPlane || zDepth >= initialZ ||
+      ctx.currentPos.z <= rPlane || modal.plane !== "G17" ||
+      !boreShift || Math.hypot(boreShift.x, boreShift.y) < 1e-7) {
+      ctx.addDiagnostic("error", "syntax", "VERIFICATION_INCOMPLETE", block.lineNumber,
+        "Haas G77 requires G17, a nonzero bore shift, R below the stock and entry plane, and Z between R and the initial plane.");
+      return;
+    }
+  }
 
   const nextState: MillDrillState = {
     code: cycleCode,
@@ -578,6 +785,9 @@ function executeDrillBlock(
     zDepth,
     qPeck,
     pDwellSec,
+    haasPeck,
+    boreShift,
+    tapRetractMultiple: haas && tapping ? tapRetractMultiple : undefined,
     ...(newCycleG === null && prevState
       ? {
           siemensRetractZ: prevState.siemensRetractZ,
@@ -589,6 +799,17 @@ function executeDrillBlock(
 
   cycleStateMap.set(modal, nextState);
   modal.cannedCycle = cycleCode;
+
+  if (pattern) {
+    const x = xWord === undefined ? ctx.currentPos.x
+      : (modal.distanceMode === "abs" ? workOffset.x : ctx.currentPos.x) + xWord * unitScale;
+    const y = yWord === undefined ? ctx.currentPos.y
+      : (modal.distanceMode === "abs" ? workOffset.y : ctx.currentPos.y) + yWord * unitScale;
+    drillBoltPattern(ctx, block, pattern, nextState, { x, y });
+    return;
+  }
+  if (haas && newCycleG !== null && opts.haasCycleWithoutAxes === false &&
+    xWord === undefined && yWord === undefined) return;
 
   // Respect L0 (store modal cycle without drilling on this block)
   if (lWord !== undefined && Math.trunc(lWord) <= 0) {
@@ -631,7 +852,7 @@ function executeDrillBlock(
           : ctx.currentPos.y + yWord * unitScale
         : ctx.currentPos.y;
 
-    drillSingleHole(ctx, block.lineNumber, nextState, holeX, holeY);
+    if (drillSingleHole(ctx, block.lineNumber, nextState, holeX, holeY) === false) return;
   }
 }
 
@@ -1992,6 +2213,8 @@ function executeG150Pocket(ctx: CycleContext, block: TokenizedBlock): void {
 export function handleMillCycle(ctx: CycleContext): boolean {
   const block = ctx.blocks[ctx.index];
   const dialect = getDialect(ctx.opts.dialect);
+  const isDrillCycle = (code: number) => DRILL_CYCLE_CODES.has(code) ||
+    (dialect.id === "haas" && (code === 74 || HAAS_BORING_CYCLES.has(code)));
 
   const gCodes: number[] = [];
   const mCodes: number[] = [];
@@ -2000,8 +2223,10 @@ export function handleMillCycle(ctx: CycleContext): boolean {
     else if (w.letter === "M") mCodes.push(Math.trunc(w.value));
   }
 
-  // Reference returns / machine-coordinate blocks always pass through to interpreter
-  if (gCodes.some((g) => NON_CYCLE_OVERRIDE_CODES.has(g))) {
+  const patternCodes = dialect.id === "haas" ? gCodes.filter((g) => HAAS_BOLT_PATTERNS.has(g)) : [];
+  const hasCoordinateOverride = gCodes.some((g) => NON_CYCLE_OVERRIDE_CODES.has(g));
+  // Reference returns / machine-coordinate blocks normally pass through to interpreter.
+  if (hasCoordinateOverride && !patternCodes.length) {
     return false;
   }
 
@@ -2032,10 +2257,27 @@ export function handleMillCycle(ctx: CycleContext): boolean {
     if (MOTION_CANCEL_CODES.has(g)) {
       activeCycleG = null;
       cancelledByG = true;
-    } else if (DRILL_CYCLE_CODES.has(g) || POCKET_CYCLE_CODES.has(g)) {
+    } else if (isDrillCycle(g) || POCKET_CYCLE_CODES.has(g)) {
       activeCycleG = g;
       cancelledByG = false;
     }
+  }
+
+  if (patternCodes.length) {
+    const [code] = patternCodes;
+    if (patternCodes.length !== 1 || hasCoordinateOverride || gCodes.some((g) => MOTION_CANCEL_CODES.has(g)) ||
+      mCodes.includes(6) || ctx.modal.plane !== "G17" ||
+      block.words.some(({ letter }) => ["A", "B", "C"].includes(letter))) {
+      reportIncompletePattern(ctx, block, `Haas G${code} requires an XY pattern block without conflicting motion or tool change.`);
+      return true;
+    }
+    if (activeCycleG === null ? !cycleStateMap.has(ctx.modal) : !isDrillCycle(activeCycleG)) {
+      reportIncompletePattern(ctx, block, `Haas G${code} requires an active drilling, tapping, or boring cycle.`);
+      return true;
+    }
+    const pattern = readBoltPattern(ctx, block, code);
+    if (pattern) executeDrillBlock(ctx, block, activeCycleG, pattern);
+    return true;
   }
 
   if (cancelledByG) {
@@ -2064,7 +2306,7 @@ export function handleMillCycle(ctx: CycleContext): boolean {
       return true;
     }
 
-    if (DRILL_CYCLE_CODES.has(activeCycleG)) {
+    if (isDrillCycle(activeCycleG)) {
       executeDrillBlock(ctx, block, activeCycleG);
       return true;
     }
@@ -2078,6 +2320,11 @@ export function handleMillCycle(ctx: CycleContext): boolean {
       return false;
     }
     if (gCodes.includes(4)) {
+      const active = cycleStateMap.get(ctx.modal);
+      const dwell = getWordEntry(block, "P");
+      if (dialect.id === "haas" && active && dwell && dwell.value >= 0) {
+        active.pDwellSec = parseDwellSeconds(dwell, dialect.id);
+      }
       return false;
     }
 

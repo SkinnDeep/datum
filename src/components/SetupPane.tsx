@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { RotateCcw } from "lucide-react";
+import { DEFAULT_HAAS_CYCLE_DELTA_MM } from "../engine/dialects";
 import type {
+  HaasBoringShiftDirection,
   MaterialId,
   StockConfig,
   WorkOffsetKey,
@@ -8,6 +10,7 @@ import type {
 import {
   formatDisplayInput,
   fromDisplayUnits,
+  toDisplayUnits,
   useSimulatorStore,
 } from "../store/useSimulatorStore";
 import { MATERIAL_PRESETS } from "../viewport/materials";
@@ -198,6 +201,8 @@ export function SetupPane() {
   const { machine, stock, workholding, workOffsets, cutterCompMode, resolution } =
     state;
   const units = stock.displayUnits;
+  const cellWidth = toDisplayUnits((stock.shape === "cylinder" ? stock.diameter : stock.width) / resolution, units);
+  const cellDepth = toDisplayUnits((stock.shape === "cylinder" ? stock.diameter : stock.depth) / resolution, units);
 
   return (
     <div className="h-full overflow-y-auto bg-bg divide-y divide-border">
@@ -438,9 +443,80 @@ export function SetupPane() {
           </div>
         </div>
 
+        {state.dialect === "haas" && (
+          <div className="grid gap-2">
+            <div>
+              <label htmlFor="haas-cycle-delta" className="mb-1 block text-[11px] text-ink-muted">
+                Haas Setting 22 · Can Cycle Delta Z ({units})
+              </label>
+              <UnitNumberInput
+                id="haas-cycle-delta"
+                valueMm={workholding.haasCycleDeltaMm ?? DEFAULT_HAAS_CYCLE_DELTA_MM}
+                units={units}
+                minMm={0}
+                onCommitMm={(haasCycleDeltaMm) => updateWorkholding({ haasCycleDeltaMm })}
+              />
+            </div>
+            {machine === "mill" && <div>
+              <label htmlFor="haas-bore-shift" className="mb-1 block text-[11px] text-ink-muted">
+                Haas Setting 27 · G76/G77 shift direction
+              </label>
+              <select
+                id="haas-bore-shift"
+                value={workholding.haasBoringShiftDirection ?? ""}
+                onChange={(event) => updateWorkholding({
+                  haasBoringShiftDirection: (event.target.value || undefined) as HaasBoringShiftDirection | undefined,
+                })}
+                className="h-8 w-full border border-border bg-surface px-2 text-xs text-ink"
+              >
+                <option value="">Select machine direction</option>
+                <option value="X+">X+</option>
+                <option value="X-">X-</option>
+                <option value="Y+">Y+</option>
+                <option value="Y-">Y-</option>
+              </select>
+            </div>}
+            {machine === "mill" && (
+              <label className="flex items-center gap-2 text-xs text-ink">
+                <input type="checkbox"
+                  checked={workholding.haasCycleWithoutAxes ?? true}
+                  onChange={(event) => updateWorkholding({ haasCycleWithoutAxes: event.target.checked })}
+                />
+                Haas Setting 28 · Run cycle without X/Y
+              </label>
+            )}
+            <div>
+              <label htmlFor="haas-retract-above-r" className="mb-1 block text-[11px] text-ink-muted">
+                Haas Setting 52 · G83 Retract Above R ({units})
+              </label>
+              <UnitNumberInput
+                id="haas-retract-above-r"
+                valueMm={workholding.haasRetractAboveRMm ?? 0}
+                units={units}
+                minMm={0}
+                onCommitMm={(haasRetractAboveRMm) => updateWorkholding({ haasRetractAboveRMm })}
+              />
+            </div>
+            {machine === "mill" && <div>
+              <label htmlFor="haas-tap-retract" className="mb-1 block text-[11px] text-ink-muted">
+                Haas Setting 130 · Tap retract speed
+              </label>
+              <select id="haas-tap-retract" value={workholding.haasTapRetractMultiple ?? 1}
+                className="h-8 w-full border border-border bg-surface px-2 text-xs text-ink"
+                onChange={(event) => updateWorkholding({ haasTapRetractMultiple: Number(event.target.value) })}>
+                {Array.from({ length: 9 }, (_, index) => (
+                  <option key={index + 1} value={index + 1}>{index + 1}×</option>
+                ))}
+              </select>
+            </div>}
+          </div>
+        )}
+
         <div>
           <span className="mb-1 block text-[11px] text-ink-muted">
-            Stock Mesh Resolution
+            Stock Mesh Resolution{machine === "mill" && (
+              ` · ${cellWidth.toPrecision(3)} × ${cellDepth.toPrecision(3)} ${units}/cell`
+            )}
           </span>
           <div className="flex h-8 border border-border bg-surface">
             <button
