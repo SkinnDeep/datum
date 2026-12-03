@@ -775,14 +775,9 @@ export class LatheStockKernel {
 
       if (isIDBore) {
         const cr = Math.max(0, tool.cornerRadius);
-        if (isRapid) {
-          const i = this.sliceIndexForZ(tz);
-          if (i >= 0) applyIDSlice(i, rTarget, tx, tz, true);
-          return;
-        }
         if (cr <= this.dz * 0.5) {
           const i = this.sliceIndexForZ(tz);
-          if (i >= 0) applyIDSlice(i, rTarget, tx, tz, false);
+          if (i >= 0) applyIDSlice(i, rTarget, tx, tz, isRapid);
         } else {
           const i0 = Math.max(0, Math.floor((tz - this.zMin) / this.dz));
           const i1 = Math.min(
@@ -796,14 +791,14 @@ export class LatheStockKernel {
               continue;
             }
             if (i === contactIdx) {
-              applyIDSlice(i, rTarget, tx, tz, false);
+              applyIDSlice(i, rTarget, tx, tz, isRapid);
             } else {
               const dzNose = Math.max(-cr, Math.min(0, zc - (tz + cr)));
               const rProfile = Math.max(
                 0,
                 rTarget - cr + Math.sqrt(Math.max(0, cr * cr - dzNose * dzNose))
               );
-              applyIDSlice(i, rProfile, tx, tz, false);
+              applyIDSlice(i, rProfile, tx, tz, isRapid);
             }
           }
         }
@@ -836,15 +831,9 @@ export class LatheStockKernel {
 
       // Default: lathe_od_turn, lathe_thread, or any other turning tool
       const cr = Math.max(0, tool.cornerRadius);
-      if (isRapid) {
-        const i = this.sliceIndexForZ(tz);
-        if (i >= 0) applyODSlice(i, rTarget, tx, tz, true);
-        return;
-      }
-
       if (cr <= this.dz * 0.5) {
         const i = this.sliceIndexForZ(tz);
-        if (i >= 0) applyODSlice(i, rTarget, tx, tz, false);
+        if (i >= 0) applyODSlice(i, rTarget, tx, tz, isRapid);
       } else {
         const i0 = Math.max(0, Math.floor((tz - this.zMin) / this.dz));
         const i1 = Math.min(
@@ -858,12 +847,12 @@ export class LatheStockKernel {
             continue;
           }
           if (i === contactIdx) {
-            applyODSlice(i, rTarget, tx, tz, false);
+            applyODSlice(i, rTarget, tx, tz, isRapid);
           } else {
             const dzNose = Math.max(-cr, Math.min(0, zc - (tz + cr)));
             const rProfile =
               rTarget + cr - Math.sqrt(Math.max(0, cr * cr - dzNose * dzNose));
-            applyODSlice(i, rProfile, tx, tz, false);
+            applyODSlice(i, rProfile, tx, tz, isRapid);
           }
         }
       }

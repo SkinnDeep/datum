@@ -752,4 +752,64 @@ describe("LatheStockKernel", () => {
     expect(lightDiags.some((d) => d.code === "CRASH_SPINDLE_OFF_CUT")).toBe(true);
     expect(lightDiags.some((d) => d.code === "COOLANT_DRY_CUT")).toBe(true);
   });
+
+  it("regression: G0 radial retract immediately after OD nose-radius cut (cr > dz*0.5) emits zero false rapid crashes", () => {
+    const kernel = new LatheStockKernel(
+      makeLatheStock({ diameter: 50.8, length: 88.9 }),
+      makeWorkholding(),
+      512
+    );
+    const noseTurn = makeLatheTool({
+      id: 1,
+      type: "lathe_od_turn",
+      cornerRadius: 0.4,
+    });
+    const noseThread = makeLatheTool({
+      id: 2,
+      type: "lathe_thread",
+      cornerRadius: 0.1,
+    });
+
+    // Cut to Z=-13.97 with cornerRadius=0.1 (> dz*0.5 = 0.0868 mm), then G0 radial retract
+    const cutDiags = kernel.stepSegment(
+      makeLatheSeg({ x: 11.94, y: 0, z: 0 }, { x: 11.94, y: 0, z: -13.97 }, { index: 1 }),
+      noseThread
+    );
+    expect(cutDiags).toEqual([]);
+
+    const retractDiags = kernel.stepSegment(
+      makeLatheSeg(
+        { x: 11.94, y: 0, z: -13.97 },
+        { x: 15, y: 0, z: -13.97 },
+        { index: 2, type: "rapid" }
+      ),
+      noseThread
+    );
+    expect(retractDiags).toEqual([]);
+
+    // Same for 0.4 mm nose radius turning tool, while real plunge into uncut stock still crashes
+    kernel.stepSegment(
+      makeLatheSeg({ x: 11.0, y: 0, z: 0 }, { x: 11.0, y: 0, z: -20.0 }, { index: 3 }),
+      noseTurn
+    );
+    const turnRetract = kernel.stepSegment(
+      makeLatheSeg(
+        { x: 11.0, y: 0, z: -20.0 },
+        { x: 18.0, y: 0, z: -20.0 },
+        { index: 4, type: "rapid" }
+      ),
+      noseTurn
+    );
+    expect(turnRetract).toEqual([]);
+
+    const realPlunge = kernel.stepSegment(
+      makeLatheSeg(
+        { x: 28, y: 0, z: -40 },
+        { x: 15, y: 0, z: -40 },
+        { index: 5, type: "rapid" }
+      ),
+      noseTurn
+    );
+    expect(realPlunge.some((d) => d.code === "CRASH_RAPID_IN_STOCK")).toBe(true);
+  });
 });

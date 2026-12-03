@@ -36,9 +36,10 @@ describe("Curated Sample Programs", () => {
     expect(sample.machine).toBe("mill");
     expect(sample.dialect).toBe("haas");
     expect(sample.stock.material).toBe("al6061");
-    expect(sample.stock.width).toBe(120);
-    expect(sample.stock.depth).toBe(90);
-    expect(sample.stock.height).toBe(25);
+    expect(sample.stock.displayUnits).toBe("in");
+    expect(sample.stock.width).toBe(127);
+    expect(sample.stock.depth).toBe(88.9);
+    expect(sample.stock.height).toBe(25.4);
     expect(sample.stock.datumPreset).toBe("top_center");
     expect(sample.expectedClean).toBe(true);
 
@@ -69,9 +70,10 @@ describe("Curated Sample Programs", () => {
     expect(sample.machine).toBe("mill");
     expect(sample.dialect).toBe("haas");
     expect(sample.stock.material).toBe("steel4140");
-    expect(sample.stock.width).toBe(100);
-    expect(sample.stock.depth).toBe(80);
-    expect(sample.stock.height).toBe(25);
+    expect(sample.stock.displayUnits).toBe("in");
+    expect(sample.stock.width).toBe(101.6);
+    expect(sample.stock.depth).toBe(76.2);
+    expect(sample.stock.height).toBe(25.4);
     expect(sample.expectedClean).toBe(false);
 
     const t0 = performance.now();
@@ -94,14 +96,15 @@ describe("Curated Sample Programs", () => {
     expect(codes.has("CRASH_FLUTE_DEPTH_EXCEEDED")).toBe(true);
   });
 
-  it("3. fanuc-lathe-shaft simulates cleanly with OD, groove, drill, bore, and M24x1.5 thread in < 1500 ms", () => {
+  it("3. fanuc-lathe-shaft simulates cleanly with OD, groove, drill, bore, and 1.00-12 UNF thread in < 1500 ms", () => {
     const sample = getSample("fanuc-lathe-shaft");
     expect(sample.machine).toBe("lathe");
     expect(sample.dialect).toBe("fanuc");
     expect(sample.stock.material).toBe("brass360");
-    expect(sample.stock.diameter).toBe(50);
-    expect(sample.stock.length).toBe(90);
-    expect(sample.workholding.latheChuckZ).toBe(-72);
+    expect(sample.stock.displayUnits).toBe("in");
+    expect(sample.stock.diameter).toBe(50.8);
+    expect(sample.stock.length).toBe(88.9);
+    expect(sample.workholding.latheChuckZ).toBe(-71.12);
     expect(sample.expectedClean).toBe(true);
 
     const t0 = performance.now();
@@ -128,12 +131,12 @@ describe("Curated Sample Programs", () => {
     expect(mesh.threadAttr).toBeDefined();
     expect(mesh.threadAttr!.some((p) => p > 0)).toBe(true);
 
-    // Verify non-zero inner bore radius exists in cutaway mesh (ID bore Ø18 => r=9 mm)
+    // Verify non-zero inner bore radius exists in cutaway mesh (ID bore Ø0.750 => r=9.525 mm)
     let hasBoreSurface = false;
     for (let i = 0; i < mesh.positions.length; i += 3) {
       const r = Math.hypot(mesh.positions[i], mesh.positions[i + 1]);
       const z = mesh.positions[i + 2];
-      if (r > 5.5 && r < 9.5 && z < -2 && z > -27) {
+      if (r > 5.5 && r < 10.0 && z < -2 && z > -26) {
         hasBoreSurface = true;
         break;
       }
@@ -146,9 +149,10 @@ describe("Curated Sample Programs", () => {
     expect(sample.machine).toBe("lathe");
     expect(sample.dialect).toBe("fanuc");
     expect(sample.stock.material).toBe("al6061");
-    expect(sample.stock.diameter).toBe(50);
-    expect(sample.stock.length).toBe(80);
-    expect(sample.workholding.latheChuckZ).toBe(-60);
+    expect(sample.stock.displayUnits).toBe("in");
+    expect(sample.stock.diameter).toBe(50.8);
+    expect(sample.stock.length).toBe(76.2);
+    expect(sample.workholding.latheChuckZ).toBe(-58.42);
     expect(sample.expectedClean).toBe(false);
 
     const t0 = performance.now();

@@ -32,7 +32,7 @@ import type {
 import type { CameraPreset } from "../viewport/SceneController";
 import { SAMPLE_PROGRAMS, type SampleProgram } from "../samples/programs";
 
-export const STORAGE_KEY = "datum_state_v1";
+export const STORAGE_KEY = "datum_state_v2";
 export const MM_PER_INCH = 25.4;
 
 export type PlaybackSpeed = 0.5 | 1 | 2 | 4 | 8 | 16;
